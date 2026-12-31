@@ -100,7 +100,7 @@ pub fn light(c: Rgb) -> f32 {
     (0.3 * c[0] as f32 + 0.59 * c[1] as f32 + 0.11 * c[2] as f32) / 255.
 }
 
-fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     std::array::from_fn(|i| {
         (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t)
             .round()

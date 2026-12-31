@@ -1,6 +1,6 @@
 """A terminal that only exists in a script: runs the desktop, plays a hand, and keeps what a real one would show.
 Needs pillow and numpy. Use:  t = Eye(cols, rows, cell=(16,32), pixels=True); t.click(..); t.wait(.5); t.png("a.png")"""
-import base64, fcntl, os, pty, re, select, struct, sys, termios, time, unicodedata, zlib
+import base64, fcntl, io, os, pty, re, select, struct, sys, termios, time, unicodedata, zlib
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
@@ -108,12 +108,14 @@ class Eye:
         k = dict(p.split(b"=", 1) for p in head.split(b",") if b"=" in p)
         a = k.get(b"a", b"")
         if a == b"q":
-            if self.pixels: self.send(b"\x1b_Gi=31;OK\x1b\\")
+            if self.pixels: self.send(b"\x1b_Gi=" + k[b"i"] + b";OK\x1b\\")
         elif a == b"t" or (not a and self.part):
             if a: self.part = [k, []]
             self.part[1].append(data)
             if k.get(b"m") != b"1":
                 h, d = self.part; self.part = None
+                if h[b"f"] == b"100":
+                    self.img[int(h[b"i"])] = np.asarray(Image.open(io.BytesIO(base64.b64decode(b"".join(d)))).convert("RGB")); return
                 w, hh = int(h[b"s"]), int(h[b"v"])
                 self.img[int(h[b"i"])] = np.frombuffer(zlib.decompress(base64.b64decode(b"".join(d))), np.uint8).reshape(hh, w, 3)
         elif a == b"p":

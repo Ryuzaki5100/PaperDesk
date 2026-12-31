@@ -11,6 +11,7 @@ mod draw;
 mod files;
 mod keys;
 mod machine;
+mod motion;
 mod screen;
 mod server;
 mod settings;

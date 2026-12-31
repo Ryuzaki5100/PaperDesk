@@ -91,7 +91,7 @@ fn read(b: &mut [u8]) -> usize {
 
 /// What the terminal can do. The last question is one that every terminal answers.
 fn ask(plain: bool) -> [u8; 6] {
-    say(b"\x1b[16t\x1b[?1016$p\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+    say(b"\x1b[16t\x1b[?1016$p\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b_Gi=32,a=q,t=d,f=100;iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAMAAAAoyzS7AAAAA1BMVEUAAACnej3aAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==\x1b\\\x1b[c");
     let (mut all, begun) = (vec![], Instant::now());
     let mut b = [0; 4096];
     let has = |all: &[u8], w: &[u8]| all.windows(w.len()).any(|x| x == w);
@@ -123,7 +123,7 @@ fn ask(plain: bool) -> [u8; 6] {
         && cell.is_some();
     let (w, h) = cell.unwrap_or((8, 16));
     [
-        pictures as u8,
+        pictures as u8 | (has(&all, b"i=32;OK") as u8) << 1, // the second: pictures packed as PNG
         fine as u8,
         w as u8,
         (w >> 8) as u8,

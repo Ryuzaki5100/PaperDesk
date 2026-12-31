@@ -5,6 +5,7 @@
 use crate::{
     canvas::Photo,
     config,
+    theme::{self, Palette, Rgb},
     keys::{Code, ALT, CMD, CTRL, SHIFT},
 };
 use base64::prelude::*;
@@ -17,8 +18,8 @@ use std::{
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{mpsc, Arc},
-    time::Duration,
+    sync::{mpsc, Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 pub enum Ev {
@@ -39,7 +40,12 @@ pub struct Page {
     size: (i32, i32),
     scale: f32,
     first: String,
-    ack: Option<i64>,
+    /// pictures that have come and were not answered yet; the browser stops when two are missing
+    acks: Vec<i64>,
+    /// a turn of the wheel, in the terminal's pixels
+    pub step: i32,
+    /// something was asked for that should bring a new picture
+    want: Option<Instant>,
     held: u32,
     at: (f32, f32),
 }
@@ -57,7 +63,9 @@ impl Page {
             size: (0, 0),
             scale: 1.,
             first: url,
-            ack: None,
+            acks: vec![],
+            step: 128,
+            want: None,
             held: 0,
             at: (0., 0.),
         }
@@ -67,6 +75,7 @@ impl Page {
 enum Asked {
     Target(u64),
     Session(u64),
+    Go,
     Copy,
 }
 /// What the desktop has to do about something the browser said.
@@ -82,7 +91,63 @@ pub struct Browser {
     to: mpsc::Sender<Vec<u8>>,
     ids: i64,
     asked: HashMap<i64, Asked>,
+    dye: Arc<Mutex<Dye>>,
+    look: Option<Look>,
 }
+
+/// The desktop's look, as pages get it.
+#[derive(Clone, PartialEq)]
+pub struct Look {
+    pub paper: bool,
+    pub pal: Palette,
+    /// pages as they are, or in the desktop's colours
+    pub own: bool,
+}
+
+/// Greys become the look's tones, as light or dark as they were; what has a colour of its own keeps it.
+#[derive(Clone)]
+struct Dye(Option<Box<[Rgb; 256]>>);
+impl Dye {
+    fn new(l: &Look) -> Dye {
+        if l.own {
+            return Dye(None);
+        }
+        let light = |c: Rgb| (c[0] as f32 * 0.3 + c[1] as f32 * 0.59 + c[2] as f32 * 0.11) / 255.;
+        let mut steps: Vec<(f32, Rgb)> = [theme::GROUND, theme::LIFT, theme::DEEP, theme::QUIET, theme::TEXT, theme::TOP].map(|i| l.pal[i as usize]).map(|c| (light(c), c)).to_vec();
+        steps.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (lo, hi) = (steps[0].0, steps[5].0);
+        // a dark page is hardly ever quite black
+        let foot = if l.paper { 0. } else { 20. / 255. };
+        Dye(Some(Box::new(std::array::from_fn(|i| {
+            let v = lo + ((i as f32 / 255. - foot) / (1. - foot)).clamp(0., 1.) * (hi - lo);
+            let k = (1..5).find(|k| v <= steps[*k].0).unwrap_or(5);
+            let (a, b) = (steps[k - 1], steps[k]);
+            theme::mix(a.1, b.1, ((v - a.0) / (b.0 - a.0).max(0.001)).clamp(0., 1.))
+        }))))
+    }
+    fn on(&self, rgb: &mut [u8]) {
+        let Some(t) = &self.0 else { return };
+        for v in rgb.chunks_exact_mut(3) {
+            let (r, g, b) = (v[0] as i32, v[1] as i32, v[2] as i32);
+            let much = r.max(g).max(b) - r.min(g).min(b);
+            if much >= 72 {
+                continue;
+            }
+            let to = t[((r * 77 + g * 151 + b * 28) >> 8) as usize];
+            let keep = ((much - 24) * 5).max(0); // of 240
+            for (v, to) in v.iter_mut().zip(to) {
+                *v = ((*v as i32 * keep + to as i32 * (240 - keep)) / 240) as u8;
+            }
+        }
+    }
+}
+
+/// Who only counts and shows things for sale; pages come much sooner without them.
+const ADS: [&str; 22] = [
+    "doubleclick.net", "googlesyndication.com", "googletagmanager.com", "googletagservices.com", "google-analytics.com", "googleadservices.com",
+    "adservice.google.com", "amazon-adsystem.com", "adnxs.com", "criteo.com", "criteo.net", "taboola.com", "outbrain.com", "pubmatic.com",
+    "rubiconproject.com", "scorecardresearch.com", "quantserve.com", "hotjar.com", "moatads.com", "adsrvr.org", "openx.net", "casalemedia.com",
+];
 
 pub fn program(c: &config::Web) -> Option<PathBuf> {
     let is = |p: &Path| p.is_file();
@@ -114,7 +179,7 @@ fn pipe() -> std::io::Result<(File, File)> {
 }
 
 impl Browser {
-    pub fn start(program: &Path, heard: impl Fn(Ev) -> bool + Send + 'static) -> Result<Browser, String> {
+    pub fn start(program: &Path, ads: bool, heard: impl Fn(Ev) -> bool + Send + 'static) -> Result<Browser, String> {
         let say = |e: std::io::Error| format!("The browser does not start: {e}");
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let data = std::env::var_os("XDG_DATA_HOME").map_or(home.join(".local/share"), PathBuf::from).join("paperdesk/web");
@@ -129,8 +194,18 @@ impl Browser {
             "--no-default-browser-check",
             "--mute-audio",
             "--disable-background-networking",
+            // the system's one asks in a window for its password, and through SSH nobody sees that: no page would ever come
+            "--password-store=basic",
             "--disable-features=Translate,MediaRouter",
+            // there is no screen for a graphics card to draw on; it would be tried again and again
+            "--disable-gpu",
+            // steps of whole tiles, see `mouse`; what lies between them would have to be sent anew every time
+            "--disable-smooth-scrolling",
+            "--disable-extensions",
+            "--disable-component-update",
+            "--disable-sync",
         ])
+        .args((!ads).then(|| format!("--host-rules={}", ADS.map(|a| format!("MAP {a} ~NOTFOUND, MAP *.{a} ~NOTFOUND")).join(", "))))
         .arg(format!("--user-data-dir={}", data.display()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -154,20 +229,22 @@ impl Browser {
                 }
             }
         });
+        let dye = Arc::new(Mutex::new(Dye(None)));
+        let with = dye.clone();
         std::thread::spawn(move || {
             let (mut r, mut b) = (BufReader::with_capacity(1 << 18, r2), vec![]);
             while matches!(r.read_until(0, &mut b), Ok(1..)) {
                 b.pop();
                 let v: Value = serde_json::from_slice(&b).unwrap_or_default();
                 b.clear();
-                let e = if v["method"] == "Page.screencastFrame" { picture(&v).unwrap_or(Ev::Json(Value::Null)) } else { Ev::Json(v) };
+                let e = if v["method"] == "Page.screencastFrame" { picture(&v, &with).unwrap_or(Ev::Json(Value::Null)) } else { Ev::Json(v) };
                 if !heard(e) {
                     return;
                 }
             }
             heard(Ev::Gone);
         });
-        let mut b = Browser { child: Some(child), to, ids: 0, asked: HashMap::new() };
+        let mut b = Browser { child: Some(child), to, ids: 0, asked: HashMap::new(), dye, look: None };
         b.say("", "Target.setDiscoverTargets", json!({"discover": true}));
         b.say("", "Browser.setDownloadBehavior", json!({"behavior": "deny"}));
         Ok(b)
@@ -200,11 +277,13 @@ impl Browser {
     pub fn go(&mut self, p: &mut Page, url: &str) {
         p.typing = None;
         p.busy = true;
+        p.want = Some(Instant::now());
         p.url = url.into();
         if p.session.is_empty() {
             p.first = url.into();
         } else {
-            self.page(p, "Page.navigate", json!({"url": url}));
+            let id = self.page(p, "Page.navigate", json!({"url": url}));
+            self.asked.insert(id, Asked::Go);
         }
     }
     /// How large the page is, in the terminal's pixels, and how much larger than usual it is drawn.
@@ -221,11 +300,60 @@ impl Browser {
         );
         self.page(p, "Page.stopScreencast", json!({}));
         self.page(p, "Page.startScreencast", json!({"format": "jpeg", "quality": 85, "maxWidth": size.0, "maxHeight": size.1}));
-        p.ack = None;
+        p.acks.clear();
+    }
+
+    /// Pages follow the look, now and from now on.
+    pub fn dress(&mut self, l: Look, pages: Vec<(u64, &mut Page)>) {
+        if self.look.as_ref() == Some(&l) {
+            return;
+        }
+        if let Ok(mut d) = self.dye.lock() {
+            *d = Dye::new(&l);
+        }
+        self.look = Some(l);
+        for (_, p) in pages {
+            self.wear(p);
+            p.size = (0, 0); // a new picture
+        }
+    }
+    fn wear(&mut self, p: &Page) {
+        let Some(l) = self.look.clone() else { return };
+        let (scheme, css) = if l.own {
+            ("", String::new())
+        } else {
+            let c = |i: u8| { let c = l.pal[i as usize]; format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]) };
+            (
+                if l.paper { "light" } else { "dark" },
+                format!(
+                    ":where(a:any-link){{color:{0}}} :where(html){{accent-color:{0};scrollbar-color:{1} {2}}} ::selection{{background:{0};color:{2}}}",
+                    c(theme::TEXT), c(theme::QUIET), c(theme::GROUND)
+                ),
+            )
+        };
+        self.page(p, "Emulation.setEmulatedMedia", json!({"features": [{"name": "prefers-color-scheme", "value": scheme}]}));
+        let dark = !l.own && !l.paper;
+        self.page(p, "Emulation.setAutoDarkModeOverride", if dark { json!({"enabled": true}) } else { json!({}) });
+        let back = if dark { json!({"color": {"r": 18, "g": 18, "b": 18, "a": 1}}) } else { json!({}) };
+        self.page(p, "Emulation.setDefaultBackgroundColorOverride", back);
+        let js = format!("(()=>{{try{{const s=new CSSStyleSheet();s.replaceSync({});document.adoptedStyleSheets=[...document.adoptedStyleSheets.filter(t=>!t.desk),s];s.desk=1}}catch(e){{}}}})()", json!(css));
+        self.page(p, "Page.addScriptToEvaluateOnNewDocument", json!({"source": js}));
+        self.page(p, "Runtime.evaluate", json!({"expression": js}));
+    }
+    /// Pages from which nothing has come for too long are asked again.
+    pub fn nudge(&mut self, p: &mut Page) {
+        if p.want.is_some_and(|t| t.elapsed() > Duration::from_millis(2500)) {
+            p.want = p.busy.then(Instant::now);
+            p.size = (0, 0);
+        }
+    }
+    pub fn stop(&mut self, p: &mut Page) {
+        p.busy = false;
+        self.page(p, "Page.stopLoading", json!({}));
     }
     /// The last picture is on its way to the glass: the next may come.
     pub fn next(&mut self, p: &mut Page) {
-        if let Some(n) = p.ack.take() {
+        for n in std::mem::take(&mut p.acks) {
             self.page(p, "Page.screencastFrameAck", json!({"sessionId": n}));
         }
     }
@@ -242,6 +370,7 @@ impl Browser {
     }
 
     pub fn key(&mut self, p: &mut Page, c: Code, m: u8) {
+        p.want.get_or_insert_with(Instant::now);
         let ctrl = m & (CTRL | CMD) != 0;
         match c {
             Code::Left if m == ALT => return self.back(p, -1),
@@ -309,13 +438,17 @@ impl Browser {
 
     /// The hand, as the terminal tells it, at a place in the page in the terminal's pixels.
     pub fn mouse(&mut self, p: &mut Page, b: u32, at: (i32, i32), down: bool, count: u32) {
+        if b & 32 == 0 {
+            p.want.get_or_insert_with(Instant::now);
+        }
         p.at = (at.0 as f32 / p.scale, at.1 as f32 / p.scale);
         let mods = [(8, 1), (16, 2), (4, 8)].iter().filter(|x| b & x.0 != 0).map(|x| x.1).sum::<i32>();
         let name = |b: u32| ["left", "middle", "right", "none"][(b & 3) as usize];
         let mut v = json!({"x": p.at.0, "y": p.at.1, "modifiers": mods, "button": "none", "buttons": p.held, "type": "mouseMoved"});
         if b & 64 != 0 {
             v["type"] = "mouseWheel".into();
-            let by = if b & 1 == 0 { -100 } else { 100 };
+            // so far that every tile lies where another one was: then only the new ones are sent
+            let by = p.step as f32 / p.scale * if b & 1 == 0 { -1. } else { 1. };
             (v["deltaX"], v["deltaY"]) = if b & 2 != 0 { (by.into(), 0.into()) } else { (0.into(), by.into()) };
         } else if b & 32 != 0 {
             if p.held != 0 {
@@ -338,7 +471,8 @@ impl Browser {
             Ev::Frame { session, ack, w, h, rgb } => {
                 if let Some((_, p)) = pages.iter_mut().find(|p| p.1.session == session) {
                     p.photo = Some(Photo { w, h, rgb: Arc::new(rgb), ..Default::default() });
-                    p.ack = Some(ack);
+                    p.acks.push(ack);
+                    p.want = None;
                 }
                 return vec![Wish::Draw];
             }
@@ -348,6 +482,16 @@ impl Browser {
         if let Some(what) = v["id"].as_i64().and_then(|i| self.asked.remove(&i)) {
             let r = &v["result"];
             match what {
+                Asked::Go => {
+                    let e = text(&r["errorText"]);
+                    if !e.is_empty() && e != "net::ERR_ABORTED" {
+                        return vec![Wish::Tell(match e.as_str() {
+                            "net::ERR_NAME_NOT_RESOLVED" => "There is no such address".into(),
+                            "net::ERR_INTERNET_DISCONNECTED" => "This machine is not connected".into(),
+                            e => format!("It does not open: {}", e.trim_start_matches("net::ERR_").replace('_', " ").to_lowercase()),
+                        })];
+                    }
+                }
                 Asked::Copy => return vec![Wish::Copy(text(&r["result"]["value"]))],
                 Asked::Target(w) => {
                     if let Some((_, p)) = pages.iter_mut().find(|p| p.0 == w) {
@@ -360,6 +504,7 @@ impl Browser {
                     if let Some((_, p)) = pages.iter_mut().find(|p| p.0 == w) {
                         p.session = text(&r["sessionId"]);
                         self.page(p, "Page.enable", json!({}));
+                        self.wear(p);
                         if p.first.is_empty() {
                             p.busy = false;
                         } else {
@@ -394,7 +539,8 @@ impl Browser {
                 }
             }
             "Page.frameStartedLoading" | "Page.frameStoppedLoading" => {
-                if let Some((_, p)) = pages.iter_mut().find(|p| p.1.session == session) {
+                // what is inside a page may load on for ever
+                if let Some((_, p)) = pages.iter_mut().find(|p| p.1.session == session && q["frameId"] == p.1.target) {
                     p.busy = kind == "Page.frameStartedLoading";
                     return vec![Wish::Draw];
                 }
@@ -405,6 +551,13 @@ impl Browser {
                     let only = q["type"] == "alert" || q["type"] == "beforeunload";
                     self.page(p, "Page.handleJavaScriptDialog", json!({"accept": only}));
                     return vec![Wish::Tell(text(&q["message"]))];
+                }
+            }
+            "Inspector.targetCrashed" => {
+                if let Some((_, p)) = pages.iter_mut().find(|p| p.1.session == session) {
+                    p.size = (0, 0);
+                    self.reload(p);
+                    return vec![Wish::Tell("The page had stopped and is loaded again".into())];
                 }
             }
             "Page.downloadWillBegin" => return vec![Wish::Tell("Files are not loaded down from here".into())],
@@ -434,9 +587,12 @@ impl Drop for Browser {
     }
 }
 
-fn picture(v: &Value) -> Option<Ev> {
+fn picture(v: &Value, dye: &Mutex<Dye>) -> Option<Ev> {
     let d = BASE64_STANDARD.decode(v["params"]["data"].as_str()?).ok()?;
     let i = image::load_from_memory(&d).ok()?.into_rgb8();
+    let mut i = i;
+    let dye = dye.lock().ok()?.clone();
+    dye.on(&mut i);
     let (w, h) = (i.width() as i32, i.height() as i32);
     let ack = v["params"]["sessionId"].as_i64()?;
     Some(Ev::Frame { session: v["sessionId"].as_str()?.into(), ack, w, h, rgb: i.into_raw() })

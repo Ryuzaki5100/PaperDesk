@@ -9,6 +9,7 @@ use crate::{
     files::{self, Files},
     keys::{self, Code, In, COMMANDS},
     machine::{Every, Machine},
+    motion::{self, Come, Ghost, Go, Way},
     screen::{Geo, Screen},
     server::Msg,
     settings::{self, Kind},
@@ -84,6 +85,8 @@ pub enum Act {
     Web(u64, u8),
     Control(usize),
     Center,
+    /// the dock beside its icons
+    Tray,
 }
 pub struct Hit {
     pub r: (i32, i32, i32, i32), // in the canvas's pixels
@@ -98,6 +101,13 @@ pub enum Do {
     Set(&'static str, String),
     Page(usize, usize),
     Run(String),
+    New(String),
+    HideAll(String),
+    CloseAll(String),
+    /// an app's place in the dock, one on or one back
+    Shift(String, i32),
+    /// out of the dock
+    Off(String),
 }
 pub struct Item {
     pub name: String,
@@ -113,6 +123,20 @@ pub enum Mode {
     Dock { at: usize },
     Arrange,
     Control { at: usize },
+    /// what can be done with an icon of the dock
+    Icon { n: usize, at: usize },
+}
+impl Mode {
+    /// what opens over everything else; 0: nothing
+    fn panel(&self) -> u8 {
+        match self {
+            Mode::Menu { .. } => 1,
+            Mode::Search { .. } => 2,
+            Mode::Control { .. } => 3,
+            Mode::Icon { .. } => 4,
+            _ => 0,
+        }
+    }
 }
 
 enum Held {
@@ -130,16 +154,11 @@ enum Held {
         bottom: bool,
     },
     Shell(u64),
+    /// an icon of the dock: let go it opens, held longer it says what else it can do
+    Icon(usize, Instant),
     Other,
 }
 
-/// Lines that run from one place to another when a window comes or goes.
-pub struct Zoom {
-    pub from: (i32, i32, i32, i32),
-    pub to: (i32, i32, i32, i32),
-    pub begun: Instant,
-}
-pub const ZOOM_MS: f32 = 140.;
 const SHARP: u128 = 200;
 
 pub struct Desk {
@@ -154,7 +173,28 @@ pub struct Desk {
     pub over: Option<Act>,
     pub pointer: (i32, i32),
     held: Option<Held>,
-    pub zooms: Vec<Zoom>,
+    pub comes: Vec<Come>,
+    pub ghosts: Vec<Ghost>,
+    /// icons that hop, places where it sparkles, fields of the control center that change, what was just pressed
+    pub hops: Vec<(String, Instant)>,
+    pub sparks: Vec<((i32, i32), Instant)>,
+    pub flips: Vec<(usize, Instant)>,
+    pub press: Option<(Act, Instant)>,
+    /// the space that goes, and since when
+    pub slide: Option<(usize, Instant)>,
+    /// how far the dock has grown under the pointer
+    pub swell: f32,
+    swelled: Instant,
+    hand: Instant, // when the pointer was last heard of
+    /// what is open over everything, since when, and where it was drawn
+    panel: u8,
+    pub panel_since: Instant,
+    pub panel_at: Option<motion::R>,
+    pub note_at: Option<motion::R>,
+    pub begun: Instant,
+    /// only letters inside shells are new
+    pub written: bool,
+    blink: Every,
     pub machine: Machine,
     browser: Option<Browser>,
     soft: Option<Instant>, // since when pages change so fast that half as fine will do
@@ -200,7 +240,23 @@ impl Desk {
             over: None,
             pointer: (-1, -1),
             held: None,
-            zooms: vec![],
+            comes: vec![],
+            ghosts: vec![],
+            hops: vec![],
+            sparks: vec![],
+            flips: vec![],
+            press: None,
+            slide: None,
+            swell: 0.,
+            swelled: Instant::now(),
+            hand: Instant::now(),
+            panel: 0,
+            panel_since: Instant::now(),
+            panel_at: None,
+            note_at: None,
+            begun: Instant::now(),
+            written: false,
+            blink: Every::new(70),
             machine: Machine::default(),
             browser: None,
             soft: None,
@@ -257,10 +313,47 @@ impl Desk {
             self.run_app("b-shell");
         }
         self.settle();
+        self.calm();
     }
     pub fn let_go(&mut self) {
         self.held = None;
         self.mode = Mode::Plain;
+        self.calm();
+    }
+    /// Whatever moves is at its end.
+    fn calm(&mut self) {
+        self.comes.clear();
+        self.ghosts.clear();
+        self.hops.clear();
+        (self.panel, self.panel_at, self.note_at, self.slide, self.swell) = (0, None, None, None, 0.);
+    }
+    /// Nothing moves where there are only characters, or if one does not want it.
+    pub fn lively(&self) -> bool {
+        self.geo.pixels && self.store.config.windows.zoom
+    }
+    fn px(&self, (x, y, w, h): Place) -> motion::R {
+        let g = &self.geo;
+        (x * g.cw / g.p, y * g.ch / g.p, w * g.cw / g.p, h * g.ch / g.p)
+    }
+    fn come(&mut self, id: u64, way: Way, from: motion::R) {
+        if self.lively() && !self.comes.iter().any(|c| c.id == id) {
+            self.comes.push(Come { id, way, from, begun: Instant::now() });
+        }
+    }
+    /// What of the last picture is there goes away.
+    fn fade(&mut self, r: Option<motion::R>, dx: i32, dy: i32) {
+        let Some(r) = r.filter(|_| self.lively()) else { return };
+        let r = motion::whole(r, &self.geo, &self.canvas);
+        let none = ratatui_core::buffer::Buffer::empty(ratatui_core::layout::Rect::ZERO);
+        let sheet = motion::sheet(&self.canvas, &none, &self.pal, &self.geo, r);
+        self.ghosts.push(Ghost { sheet, r, go: Go::Fade(dx, dy), begun: Instant::now() });
+    }
+    /// Another space comes in from the side it lies at.
+    fn to_space(&mut self, n: usize) {
+        if n != self.space && self.lively() {
+            self.slide = Some((self.space, Instant::now()));
+        }
+        self.space = n;
     }
 
     /// After a setting has changed.
@@ -312,8 +405,8 @@ impl Desk {
     pub fn dock_seen(&self) -> bool {
         match self.store.config.dock.show.as_str() {
             "always" => true,
-            "edge" => self.near || matches!(self.mode, Mode::Dock { .. }),
-            _ => matches!(self.mode, Mode::Dock { .. }),
+            "edge" => self.near || matches!(self.mode, Mode::Dock { .. } | Mode::Icon { .. }),
+            _ => matches!(self.mode, Mode::Dock { .. } | Mode::Icon { .. }),
         }
     }
     pub fn tell(&mut self, t: impl Into<String>) {
@@ -354,6 +447,8 @@ impl Desk {
             .as_ref()
             .is_some_and(|n| n.1.elapsed().as_secs() >= 4)
         {
+            let at = self.note_at.take();
+            self.fade(at, 14, 0);
             self.note = None;
             self.dirty = true;
         }
@@ -372,17 +467,23 @@ impl Desk {
             return;
         };
         let wishes = t.heard(&b, &self.colors);
+        if self.geo.pixels {
+            self.written |= seen;
+        } else {
+            self.dirty |= seen;
+        }
         for w in wishes {
             match w {
                 Wish::Title(t) => {
                     let t: String = t.chars().filter(|c| !c.is_control()).take(60).collect();
-                    self.wins[i].name = if t.is_empty() { "Shell".into() } else { t };
+                    let t = if t.is_empty() { "Shell".into() } else { t };
+                    self.dirty |= seen && t != self.wins[i].name;
+                    self.wins[i].name = t;
                 }
                 Wish::Clipboard(t) => self.copy(&t),
                 Wish::Bell => self.say.push(7),
             }
         }
-        self.dirty |= seen;
     }
     fn copy(&mut self, t: &str) {
         self.say
@@ -443,7 +544,7 @@ impl Desk {
         };
         if self.browser.is_none() {
             let tx = self.tx.clone();
-            match Browser::start(&program, move |e| tx.send(Msg::Web(e)).is_ok()) {
+            match Browser::start(&program, c.ads, move |e| tx.send(Msg::Web(e)).is_ok()) {
                 Ok(b) => self.browser = Some(b),
                 Err(e) => return self.tell(e),
             }
@@ -551,6 +652,19 @@ impl Desk {
             .any(|w| matches!(&w.inside, Inside::Shell(t) if t.holding()))
     }
     pub fn overdue(&mut self) {
+        if let Some(Held::Icon(n, t)) = self.held {
+            if t.elapsed().as_millis() > 450 {
+                self.held = Some(Held::Other);
+                self.mode = Mode::Icon { n, at: 0 };
+                self.dirty = true;
+            }
+        }
+        if self.blink.due() {
+            self.dirty |= self.loading() || (self.swell > 0. && self.swell_to() == 0.);
+            if let Some(b) = &mut self.browser {
+                Self::pages(&mut self.wins).into_iter().for_each(|(_, p)| b.nudge(p));
+            }
+        }
         for w in &mut self.wins {
             if let Inside::Shell(t) = &mut w.inside {
                 self.dirty |= t.overdue();
@@ -586,6 +700,9 @@ impl Desk {
     /// Puts a window somewhere, as large as it must be and never out of reach.
     fn put(&mut self, i: usize, (x, y, w, h): (i32, i32, i32, i32)) {
         let (cols, rows) = (self.geo.cols, self.geo.rows);
+        let (g, w0) = (self.geo, &self.wins[i]);
+        let (from, was, id) = (self.px(w0.place()), w0.place(), w0.id);
+        let from = (from.0 + w0.off.0 / g.p, from.1 + w0.off.1 / g.p, from.2, from.3);
         let win = &mut self.wins[i];
         let (lw, lh) = win.least(&self.geo);
         let (lw, lh) = if self.store.config.windows.layout == "tiles" {
@@ -602,6 +719,10 @@ impl Desk {
             t.resize(win.w - 2, win.h - 3);
         }
         self.dirty = true;
+        let seen = !self.wins[i].hidden && self.wins[i].space == self.space;
+        if seen && self.wins[i].place() != was && self.held.is_none() && !matches!(self.mode, Mode::Arrange) {
+            self.come(id, Way::Place, from);
+        }
     }
 
     pub fn here(&self) -> Vec<usize> {
@@ -620,9 +741,10 @@ impl Desk {
             let mut w = self.wins.remove(i);
             if w.hidden {
                 w.hidden = false;
-                self.zoom(self.dock_place(&w.icon), w.place());
+                self.ghosts.retain(|g| matches!(g.go, Go::Fade(..)));
+                self.come(w.id, Way::Show, self.icon_at(&w.icon));
             }
-            self.space = w.space;
+            self.to_space(w.space);
             if self.focus.is_some_and(|f| f != w.id) {
                 self.focus = None;
             }
@@ -631,40 +753,81 @@ impl Desk {
         }
     }
 
-    fn zoom(&mut self, from: (i32, i32, i32, i32), to: (i32, i32, i32, i32)) {
-        if self.store.config.windows.zoom {
-            self.zooms.push(Zoom {
-                from,
-                to,
-                begun: Instant::now(),
-            });
+    /// A window that is not there any more is still seen going.
+    fn ghost(&mut self, i: usize, go: Go) {
+        let w = &self.wins[i];
+        if !self.lively() || w.hidden || w.space != self.space || self.focus == Some(w.id) {
+            return;
+        }
+        let id = w.id;
+        let (sheet, r) = crate::draw::snap(self, i);
+        self.comes.retain(|c| c.id != id);
+        self.ghosts.push(Ghost { sheet, r, go, begun: Instant::now() });
+    }
+    /// Where an icon stands in the dock, or would.
+    fn icon_at(&self, icon: &str) -> motion::R {
+        let apps = self.dock_apps();
+        let n = apps.iter().position(|a| self.store.config.apps[a].icon == icon);
+        if let Some(h) = self.hits.iter().find(|h| n.is_some_and(|n| h.act == Act::Dock(n))) {
+            let k = (h.r.2.min(h.r.3) - 34).max(0) / 2;
+            return (h.r.0 + k, h.r.1 + k, 34, 34);
+        }
+        let (w, h) = (self.canvas.w, self.canvas.h);
+        let at = |all: i32| all / 2 + n.unwrap_or(0) as i32 * 42 - apps.len() as i32 * 21;
+        match self.store.config.dock.place.as_str() {
+            "left" => (0, at(h), 34, 34),
+            "right" => (w - 34, at(h), 34, 34),
+            _ => (at(w), h - 36, 34, 34),
         }
     }
-    /// Roughly where an icon stands in the dock.
-    fn dock_place(&self, icon: &str) -> (i32, i32, i32, i32) {
-        let g = &self.geo;
-        let apps = self.dock_apps();
-        let (n, i) = (
-            apps.len() as i32,
-            apps.iter()
-                .position(|a| self.store.config.apps[a].icon == icon)
-                .unwrap_or(0) as i32,
-        );
-        let at = |all: i32, unit: i32| all / 2 + (i * 42 - n * 21) * g.p / unit;
-        match self.store.config.dock.place.as_str() {
-            "left" => (0, at(g.rows, g.ch), 6, 3),
-            "right" => (g.cols - 6, at(g.rows, g.ch), 6, 3),
-            _ => (at(g.cols, g.cw), g.rows - 4, 8, 3),
+    /// What an icon of the dock offers.
+    pub fn icon_menu(&self, n: usize) -> Vec<Item> {
+        let Some(id) = self.dock_apps().get(n).cloned() else { return vec![] };
+        let a = &self.store.config.apps[&id];
+        let mut v = vec![];
+        let mut add = |name: String, line: &str, what: Do| v.push(Item { name, line: line.into(), icon: String::new(), what });
+        let wins: Vec<&Win> = self.wins.iter().filter(|w| w.icon == a.icon).collect();
+        for w in wins.iter().rev().take(6) {
+            let state = if w.hidden { "hidden".into() } else if w.space != self.space { format!("space {}", w.space + 1) } else { String::new() };
+            add(w.name.chars().take(26).collect(), &state, Do::Window(w.id));
+        }
+        let one = matches!(a.command.as_str(), "@settings" | "@machine"); // of these there is never a second
+        if !one || wins.is_empty() {
+            add(if wins.is_empty() { format!("Open {}", a.name) } else { "New window".into() }, "", Do::New(id.clone()));
+        }
+        if !wins.is_empty() {
+            add(if wins.len() > 1 { "Hide all" } else { "Hide" }.into(), "", Do::HideAll(a.icon.clone()));
+            add(if wins.len() > 1 { "Close all" } else { "Close" }.into(), "", Do::CloseAll(a.icon.clone()));
+        }
+        let side = self.store.config.dock.place != "bottom";
+        add(if side { "Move up" } else { "Move left" }.into(), "", Do::Shift(id.clone(), -1));
+        add(if side { "Move down" } else { "Move right" }.into(), "", Do::Shift(id.clone(), 1));
+        add("Take out of the dock".into(), "", Do::Off(id.clone()));
+        if id == "d-web" {
+            add("Web settings".into(), "", Do::Page(5, 0));
+        } else if a.icon == "shell" {
+            add("Shell settings".into(), "", Do::Page(4, 0));
+        }
+        add("Dock settings".into(), "", Do::Page(1, 0));
+        v
+    }
+    /// A hidden or covered window of this kind comes back, else there is a new one.
+    fn dock_click(&mut self, n: usize) {
+        let Some(id) = self.dock_apps().get(n).cloned() else { return };
+        self.dirty = true;
+        let icon = self.store.config.apps[&id].icon.clone();
+        let front = self.front().map(|i| self.wins[i].id);
+        let old = self.wins.iter().rev().find(|w| w.icon == icon && Some(w.id) != front).map(|w| w.id);
+        match old {
+            Some(w) => self.raise(w),
+            _ => self.run_app(&id),
         }
     }
     pub fn dock_apps(&self) -> Vec<String> {
-        self.store
-            .config
-            .apps
-            .iter()
-            .filter(|(_, a)| a.dock)
-            .map(|(k, _)| k.clone())
-            .collect()
+        let c = &self.store.config;
+        let mut v: Vec<String> = c.apps.iter().filter(|(_, a)| a.dock).map(|(k, _)| k.clone()).collect();
+        v.sort_by_key(|k| c.dock.order.iter().position(|o| o == k).unwrap_or(99)); // the rest as it was
+        v
     }
 
     // windows -------------------------------------------------------------------------------------------------------
@@ -687,7 +850,10 @@ impl Desk {
             Err(e) => self.tell(e),
             Ok(inside) => {
                 let (name, icon) = (name.to_string(), icon.to_string());
-                self.zoom(self.dock_place(&icon), (x, y, w, h));
+                self.come(id, Way::Open, self.icon_at(&icon));
+                if self.lively() {
+                    self.hops.push((icon.clone(), Instant::now()));
+                }
                 let shell = matches!(inside, Inside::Shell(_));
                 self.wins.push(Win {
                     id,
@@ -790,11 +956,8 @@ impl Desk {
 
     fn close(&mut self, id: u64) {
         if let Some(i) = self.index(id) {
+            self.ghost(i, Go::Close);
             let w = self.wins.remove(i);
-            if !w.hidden && w.space == self.space {
-                let (x, y, ww, h) = w.place();
-                self.zoom((x, y, ww, h), (x + ww / 2, y + h / 2, 2, 1));
-            }
             if let (Inside::Web(p), Some(b)) = (&w.inside, &mut self.browser) {
                 b.close(p);
                 if Self::pages(&mut self.wins).is_empty() {
@@ -810,9 +973,9 @@ impl Desk {
     }
     fn hide(&mut self, id: u64) {
         if let Some(i) = self.index(id) {
+            let to = self.icon_at(&self.wins[i].icon);
+            self.ghost(i, Go::Hide(to, self.store.config.dock.place == "bottom"));
             self.wins[i].hidden = true;
-            let (from, to) = (self.wins[i].place(), self.dock_place(&self.wins[i].icon));
-            self.zoom(from, to);
             self.focus = None;
             self.settle();
         }
@@ -951,7 +1114,7 @@ impl Desk {
                 let n = s.chars().last().and_then(|c| c.to_digit(10)).unwrap_or(0) as usize;
                 if (1..=4).contains(&n) {
                     if s.starts_with("space") {
-                        self.space = n - 1;
+                        self.to_space(n - 1);
                         self.settle();
                     } else if let Some(i) = w
                         .and_then(|w| self.index(w))
@@ -984,6 +1147,8 @@ impl Desk {
                 match k {
                     "color" => self.set(&format!("{l}.color"), v.into()),
                     "lines" => self.set(&format!("{l}.lines"), (v == "true").into()),
+                    "glass" => self.set(&format!("{l}.glass"), v.into()),
+                    "windows.zoom" => self.set(k, (v == "true").into()),
                     "wallpaper" => {
                         let all = &crate::canvas::WALLPAPERS;
                         let i = all
@@ -999,6 +1164,29 @@ impl Desk {
                 }
             }
             Do::Page(t, r) => self.open_settings(t, r),
+            Do::New(a) => self.run_app(&a),
+            Do::HideAll(icon) | Do::CloseAll(icon) if self.wins.iter().all(|w| w.icon != icon) => {}
+            Do::HideAll(icon) => {
+                let all: Vec<u64> = self.here().into_iter().filter(|i| self.wins[*i].icon == icon).map(|i| self.wins[i].id).collect();
+                all.into_iter().for_each(|w| self.hide(w));
+            }
+            Do::CloseAll(icon) => {
+                let all: Vec<u64> = self.wins.iter().filter(|w| w.icon == icon).map(|w| w.id).collect();
+                all.into_iter().for_each(|w| self.close(w));
+            }
+            Do::Shift(app, by) => {
+                let mut all = self.dock_apps();
+                if let Some(i) = all.iter().position(|a| *a == app) {
+                    let to = (i as i32 + by).clamp(0, all.len() as i32 - 1) as usize;
+                    all.swap(i, to);
+                    self.set("dock.order", all.into());
+                    self.mode = Mode::Icon { n: to, at: 0 };
+                }
+            }
+            Do::Off(app) => {
+                self.set(&format!("apps.{app}.dock"), false.into());
+                self.tell("It is still in the search, and in the settings of the dock");
+            }
             Do::Run(c) => self.open_shell(
                 &c.clone(),
                 "shell",
@@ -1140,6 +1328,18 @@ impl Desk {
                 if l.lines { "On" } else { "Off" }.into(),
                 l.lines,
                 Do::Set("lines", (!l.lines).to_string()),
+            ),
+            f(
+                "Glass",
+                match l.glass.as_str() { "off" => "Off", "all" => "Everything", _ => "Bar and menus" }.into(),
+                l.glass != "off",
+                Do::Set("glass", match l.glass.as_str() { "off" => "panels", "panels" => "all", _ => "off" }.into()),
+            ),
+            f(
+                "Animations",
+                if c.windows.zoom { "On" } else { "Off" }.into(),
+                c.windows.zoom,
+                Do::Set("windows.zoom", (!c.windows.zoom).to_string()),
             ),
             f(
                 "Settings",
@@ -1327,7 +1527,8 @@ impl Desk {
                 match &mut self.wins[i].inside {
                     Inside::Shell(t) => {
                         t.key(code, mods);
-                        self.dirty = true;
+                        self.written = true;
+                        self.dirty |= !self.geo.pixels;
                     }
                     Inside::Settings { .. } => self.settings_key(i, code, mods),
                     Inside::Machine => {}
@@ -1399,12 +1600,33 @@ impl Desk {
                     }
                 }
             }
+            Mode::Icon { n, at } => {
+                let (n, a) = (*n, *at);
+                let mut all = self.icon_menu(n);
+                self.dirty = true;
+                self.mode = match code {
+                    Code::Enter if a < all.len() => return self.act(all.swap_remove(a).what),
+                    Code::Up | Code::Down => Mode::Icon { n, at: up_down(a, all.len()) },
+                    Code::Left | Code::Right => {
+                        let k = self.dock_apps().len().max(1);
+                        Mode::Icon { n: (n + if code == Code::Left { k - 1 } else { 1 }) % k, at: 0 }
+                    }
+                    Code::Esc => Mode::Dock { at: n },
+                    _ => Mode::Plain,
+                };
+            }
             Mode::Dock { at } => {
                 let a = *at;
                 let apps = self.dock_apps();
                 let n = apps.len().max(1);
                 self.dirty = true;
+                let more = match self.store.config.dock.place.as_str() {
+                    "left" => Code::Right,
+                    "right" => Code::Left,
+                    _ => Code::Up,
+                };
                 match code {
+                    c if c == more || c == Code::Char('m') => self.mode = Mode::Icon { n: a, at: 0 },
                     Code::Left | Code::Up => {
                         self.mode = Mode::Dock {
                             at: (a + n - 1) % n,
@@ -1469,6 +1691,9 @@ impl Desk {
         let mut all = self.controls();
         if i < all.len() {
             let what = all.swap_remove(i).what;
+            if self.lively() {
+                self.flips.push((i, Instant::now()));
+            }
             let goes = matches!(what, Do::Command("focus" | "settings"));
             self.act(what);
             if !goes {
@@ -1638,7 +1863,8 @@ impl Desk {
         }
         if let Inside::Shell(t) = &mut self.wins[i].inside {
             let got = t.mouse(b, x, y, down, wheel);
-            self.dirty |= b & 64 != 0 || t.selecting() || got.is_some();
+            self.written |= b & 64 != 0 || t.selecting() || got.is_some();
+            self.dirty |= self.written && !self.geo.pixels;
             if let Some(t) = got.filter(|_| self.store.config.shell.copy) {
                 self.copy(&t);
                 self.tell("Copied");
@@ -1648,6 +1874,7 @@ impl Desk {
 
     fn mouse(&mut self, b: u32, p: (i32, i32), down: bool) {
         self.pointer = p;
+        self.hand = Instant::now();
         if self.store.config.dock.show == "edge" {
             let (g, n) = (&self.geo, if self.near { self.dock_size() } else { 1 });
             let near = match self.store.config.dock.place.as_str() {
@@ -1757,7 +1984,19 @@ impl Desk {
             }
             Some(Held::Shell(id)) => self.to_shell(*id, b, p, true),
             Some(Held::Other) => {}
+            Some(Held::Icon(..)) => {
+                self.dirty |= self.swell > 0.;
+                self.over = act;
+            }
             None => {
+                if let (Mode::Icon { n, at }, Some(Act::Item(i))) = (&self.mode, &act) {
+                    if i != at {
+                        self.mode = Mode::Icon { n: *n, at: *i };
+                        self.dirty = true;
+                    }
+                }
+                // the dock follows the pointer
+                self.dirty |= self.store.config.dock.grow > 0 && self.lively() && matches!(act, Some(Act::Dock(_) | Act::Tray));
                 if let (Mode::Menu { open, at }, Some(a)) = (&self.mode, &act) {
                     let new = match a {
                         Act::Item(i) => (*open, *i),
@@ -1793,12 +2032,7 @@ impl Desk {
                     }
                 }
                 if act != self.over {
-                    let names = |a: &Option<Act>| {
-                        matches!(
-                            a,
-                            Some(Act::Dock(_) | Act::Close(_) | Act::Hide(_) | Act::Full(_))
-                        )
-                    };
+                    let names = |a: &Option<Act>| !matches!(a, None | Some(Act::Nothing | Act::Inside(_) | Act::Title(_) | Act::Edge(..)));
                     self.dirty |= names(&act) || names(&self.over);
                     self.over = act;
                 }
@@ -1809,12 +2043,16 @@ impl Desk {
     fn pressed(&mut self, b: u32, p: (i32, i32), act: Option<Act>) {
         let g = self.geo;
         self.held = Some(Held::Other);
+        if let Some(a) = act.clone().filter(|_| self.lively()) {
+            self.press = Some((a, Instant::now()));
+        }
         // a click beside a menu or the search only closes it
         match (&self.mode, &act) {
             (Mode::Menu { .. }, Some(Act::Item(_) | Act::Bar(_)))
             | (Mode::Search { .. }, Some(Act::Found(_) | Act::Nothing)) => {}
             (Mode::Control { .. }, Some(Act::Control(_) | Act::Nothing)) => {}
-            (Mode::Menu { .. } | Mode::Search { .. } | Mode::Control { .. }, _) => {
+            (Mode::Icon { .. }, Some(Act::Item(_) | Act::Nothing)) => {}
+            (Mode::Menu { .. } | Mode::Search { .. } | Mode::Control { .. } | Mode::Icon { .. }, _) => {
                 self.mode = Mode::Plain;
                 return;
             }
@@ -1842,9 +2080,11 @@ impl Desk {
             None => {
                 if b & 3 == 2 {
                     self.mode = Mode::Menu { open: 0, at: 0 };
+                } else if self.lively() {
+                    self.sparks.push((p, Instant::now()));
                 }
             }
-            Some(Act::Nothing) => {}
+            Some(Act::Nothing | Act::Tray) => {}
             Some(Act::Inside(id)) => {
                 self.held = Some(Held::Shell(id));
                 self.to_shell(id, b, p, true);
@@ -1891,6 +2131,11 @@ impl Desk {
                 if let Mode::Menu { open, .. } = self.mode {
                     let what = self.menus()[open].1[n].what.clone();
                     self.act(what);
+                } else if let Mode::Icon { n: icon, .. } = self.mode {
+                    let mut all = self.icon_menu(icon);
+                    if n < all.len() {
+                        self.act(all.swap_remove(n).what);
+                    }
                 }
             }
             Some(Act::Found(n)) => {
@@ -1901,30 +2146,15 @@ impl Desk {
                     }
                 }
             }
-            Some(Act::Dock(n)) => {
-                let Some(id) = self.dock_apps().get(n).cloned() else {
-                    return;
-                };
-                // a hidden or covered window of this kind comes back; with the right button always a new one
-                let icon = self.store.config.apps[&id].icon.clone();
-                let front = self.front().map(|i| self.wins[i].id);
-                let old = self
-                    .wins
-                    .iter()
-                    .rev()
-                    .find(|w| w.icon == icon && Some(w.id) != front)
-                    .map(|w| w.id);
-                match old {
-                    Some(w) if b & 3 != 2 => self.raise(w),
-                    _ => self.run_app(&id),
-                }
-            }
+            Some(Act::Dock(n)) if b & 3 == 2 => self.mode = Mode::Icon { n, at: 0 },
+            Some(Act::Dock(n)) => self.held = Some(Held::Icon(n, Instant::now())),
             Some(Act::Web(_, what)) => {
                 if let (Some(i), Some(b)) = (i, &mut self.browser) {
                     if let Inside::Web(p) = &mut self.wins[i].inside {
                         match what {
                             0 => b.back(p, -1),
                             1 => b.back(p, 1),
+                            2 if p.busy => b.stop(p),
                             2 => b.reload(p),
                             _ => p.typing = Some(String::new()),
                         }
@@ -1934,7 +2164,7 @@ impl Desk {
             Some(Act::Center) => self.mode = Mode::Control { at: 0 },
             Some(Act::Control(n)) => self.control(n),
             Some(Act::Space(n)) => {
-                self.space = n;
+                self.to_space(n);
                 self.settle();
             }
             Some(Act::Tab(_, t)) => {
@@ -2028,6 +2258,7 @@ impl Desk {
                 }
             }
             Some(Held::Shell(id)) => self.to_shell(id, b, p, false),
+            Some(Held::Icon(n, _)) if self.at(p) == Some(Act::Dock(n)) => self.dock_click(n),
             _ => {}
         }
     }
@@ -2048,7 +2279,17 @@ impl Desk {
 
     /// Something is on its way by itself.
     pub fn moving(&self) -> bool {
-        !self.zooms.is_empty()
+        let young = |t: Instant, ms: f32| motion::part(t, ms) < 1.;
+        !self.comes.is_empty()
+            || !self.ghosts.is_empty()
+            || !self.hops.is_empty()
+            || !self.sparks.is_empty()
+            || !self.flips.is_empty()
+            || self.press.is_some()
+            || self.slide.is_some()
+            || self.lively() && self.mode.panel() != 0 && young(self.panel_since, 420.)
+            || self.lively() && self.note.as_ref().is_some_and(|n| young(n.1, motion::PANEL))
+            || (self.swell - self.swell_to()).abs() > 0.
             || self.soft.is_some_and(|t| t.elapsed().as_millis() >= SHARP)
             || (self.wins.iter().any(|w| w.off != (0, 0))
                 && !matches!(self.held, Some(Held::Move { .. })))
@@ -2056,7 +2297,19 @@ impl Desk {
 
     /// Pages wait to be drawn finely again.
     pub fn soon(&self) -> bool {
-        self.soft.is_some()
+        self.soft.is_some() || self.loading() || matches!(self.held, Some(Held::Icon(..)))
+    }
+    fn loading(&self) -> bool {
+        self.here().iter().any(|i| matches!(&self.wins[*i].inside, Inside::Web(p) if p.busy))
+    }
+    fn swell_to(&self) -> f32 {
+        let on = matches!(self.over, Some(Act::Dock(_) | Act::Tray))
+            && self.hand.elapsed().as_secs() < 4 // after a tap no pointer goes away again
+            && self.store.config.dock.grow > 0
+            && self.lively()
+            && matches!(self.held, None | Some(Held::Icon(..)))
+            && self.dock_seen();
+        on as u8 as f32
     }
     fn fit_pages(&mut self) {
         if matches!(self.held, Some(Held::Size { .. })) {
@@ -2067,6 +2320,9 @@ impl Desk {
         for w in &mut self.wins {
             let (_, _, pw, ph) = crate::draw::page(w, &g, focus == Some(w.id));
             if let Inside::Web(p) = &mut w.inside {
+                // a multiple of 16 as well: the browser packs its pictures in squares of that size, and they come out the same
+                let tile = crate::screen::TH * g.ch;
+                p.step = if tile % 16 == 8 { 2 * tile } else { tile };
                 b.fit(p, (pw * g.p, ph * g.p), g.ch as f32 / 16. * zoom.clamp(25, 400) as f32 / 100.);
             }
         }
@@ -2088,9 +2344,36 @@ impl Desk {
                 w.off = (f(w.off.0), f(w.off.1));
             }
         }
-        self.zooms
-            .retain(|z| (z.begun.elapsed().as_millis() as f32) < ZOOM_MS);
+        // only what a shell writes: the pictures stay as they are
+        let still = self.geo.pixels && self.written && !self.dirty && !self.moving() && self.paper.is_some();
+        self.written = false;
+        self.comes.retain(|c| motion::part(c.begun, c.ms()) < 1.);
+        self.ghosts.retain(|g| motion::part(g.begun, g.ms()) < 1.);
+        self.hops.retain(|h| motion::part(h.1, motion::HOP) < 1.);
+        self.sparks.retain(|h| motion::part(h.1, motion::SPARK) < 1.);
+        self.flips.retain(|h| motion::part(h.1, motion::FLIP) < 1.);
+        self.press = self.press.take().filter(|p| motion::part(p.1, motion::PRESS) < 1.);
+        self.slide = self.slide.filter(|p| motion::part(p.1, motion::SLIDE) < 1.);
+        let to = self.swell_to();
+        self.swell += (to - self.swell) * (1. - (-self.swelled.elapsed().as_secs_f32().min(0.05) / 0.045).exp());
+        self.swelled = Instant::now();
+        if (self.swell - to).abs() < 0.02 {
+            self.swell = to;
+        }
+        let panel = self.mode.panel();
+        if panel != self.panel {
+            let (at, dy) = (self.panel_at.take(), if self.panel == 4 { 6 } else { -6 });
+            if self.panel != 0 {
+                self.fade(at, 0, dy);
+            }
+            self.panel = panel;
+            self.panel_since = Instant::now();
+        }
         self.dirty = false;
+        let (paper, own) = (self.store.config.paper(), self.store.config.web.look == "own");
+        if let Some(b) = &mut self.browser {
+            b.dress(web::Look { paper, pal: self.pal, own }, Self::pages(&mut self.wins));
+        }
         self.fit_pages();
         let pushed = matches!(self.held, Some(Held::Move { .. })) && self.browser.is_some();
         if pushed {
@@ -2098,7 +2381,9 @@ impl Desk {
         } else if self.soft.is_some_and(|t| t.elapsed().as_millis() >= SHARP) {
             self.soft = None;
         }
+        self.canvas.still = still;
         let out = crate::draw::all(self, s, self.soft.is_some());
+        self.canvas.still = false;
         let here = self.here();
         if let Some(b) = &mut self.browser {
             for i in here {

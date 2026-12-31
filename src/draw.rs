@@ -4,8 +4,9 @@
 //! From the back to the front; whatever is drawn also says what a click there does (`hits`).
 
 use crate::{
-    canvas::{icon, lens, picture, wallpaper, wide, Canvas},
-    desk::{small, Act, Desk, Hit, Inside, Mode, Win, ZOOM_MS},
+    canvas::{icon, lens, picture, tones, wallpaper, wide, Canvas, Icon, Photo},
+    desk::{small, Act, Desk, Do, Hit, Inside, Mode, Win},
+    motion::{self, both, melt, out, over, part, photo, seen, shape, sheet, whole, Come, From, Go, Sheet, Way, R},
     screen::{Cursor, Geo, Screen},
     settings::{self, Kind},
     theme::*,
@@ -13,8 +14,6 @@ use crate::{
     web::Page,
 };
 use ratatui_core::{buffer::Buffer, layout::Rect, style::Color};
-
-type R = (i32, i32, i32, i32);
 
 struct Pen<'a> {
     c: Canvas,
@@ -24,6 +23,10 @@ struct Pen<'a> {
     paper: bool,
     round: bool,
     caps: bool,
+    /// 0 none, 1 what floats, 2 shells too
+    glass: u8,
+    /// the screen before a panel came, while it comes
+    before: Option<(Canvas, Buffer)>,
     d: &'a Desk,
 }
 
@@ -111,9 +114,13 @@ impl Pen<'_> {
     }
     /// A field that floats: a menu, the search, a note.
     fn float(&mut self, r: R) {
+        let edge = if self.paper { TOP } else { TEXT };
+        if self.glass > 0 {
+            self.shadow(r);
+            return self.pane(r, if self.paper { GROUND } else { LIFT }, Some(edge), 0.62);
+        }
         self.clear(r);
         self.shadow(r);
-        let edge = if self.paper { TOP } else { TEXT };
         self.c.field(
             r.0,
             r.1,
@@ -127,12 +134,196 @@ impl Pen<'_> {
     fn chosen(&mut self, (x, y, w, h): R) {
         self.c.field(x, y, w, h, SEL, SEL, self.round);
     }
+    fn at(&self, a: &Act) -> bool {
+        self.d.over.as_ref() == Some(a)
+    }
+    /// How far a click on this is past, 1 right after it.
+    fn pressed(&self, a: &Act) -> f32 {
+        self.d.press.as_ref().filter(|p| p.0 == *a).map_or(0., |p| 1. - part(p.1, motion::PRESS))
+    }
+    /// Puts a picture there, in our pixels, instead of whatever there is.
+    fn lay(&mut self, r: R, v: &[Rgb]) {
+        self.clear(r);
+        let w = whole(r, &self.g, &self.c);
+        self.c.photo(w, &photo(v, w.2, w.3), (w.2 * self.g.p, w.3 * self.g.p));
+    }
+    fn seen(&self, r: R) -> Vec<Rgb> {
+        seen(&self.c, &self.buf, &self.d.pal, &self.g, r)
+    }
+    /// A pane of glass: what lies below out of focus, a coat of `base` over it, light along its upper edge.
+    fn pane(&mut self, r: R, base: u8, edge: Option<u8>, coat: f32) {
+        if self.c.still {
+            return self.clear(r);
+        }
+        let w = whole(r, &self.g, &self.c);
+        let clear = self.seen(w);
+        let mut soft = clear.clone();
+        motion::blur(&mut soft, w.2, w.3, 4);
+        let pal = &self.d.pal;
+        let (base, light) = (pal[base as usize], if self.paper { [255; 3] } else { pal[TOP as usize] });
+        let v: Vec<Rgb> = (0..w.2 * w.3)
+            .map(|i| {
+                let (x, y) = (w.0 + i % w.2 - r.0, w.1 + i / w.2 - r.1);
+                let (a, b) = (clear[i as usize], soft[i as usize]);
+                // letters have to be read on it, whatever lies below
+                let b = if self.paper { mix(b, [255; 3], 0.25) } else { b.map(|v| if v > 90 { 90 + (v - 90) / 3 } else { v }) };
+                let mut kind = shape(x, y, r.2, r.3, self.round && edge.is_some());
+                if edge.is_none() && kind == 1 {
+                    kind = 2;
+                }
+                match kind {
+                    0 => a,
+                    1 => mix(b, pal[edge.unwrap_or(TOP) as usize], 0.8),
+                    _ => {
+                        // thinner at the top, where the light falls in
+                        let down = y as f32 / r.3 as f32;
+                        let c = mix(b, base, coat - 0.10 * (1. - down));
+                        let shine = if edge.is_some() && y == 1 { 0.30 } else { 0.06 * (1. - down * 2.).max(0.) };
+                        mix(c, light, shine).map(|v| v & 0xFC)
+                    }
+                }
+            })
+            .collect();
+        self.lay(r, &v);
+    }
+    /// A picture on its way: `f` says for every point which one of it is seen there.
+    fn blit(&mut self, r: R, s: &Sheet, f: impl Fn(f32, f32) -> From) {
+        let (x0, y0) = (r.0.max(0), r.1.max(0));
+        let r = (x0, y0, (r.0 + r.2).min(self.c.w) - x0, (r.1 + r.3).min(self.c.h) - y0);
+        if r.2 <= 0 || r.3 <= 0 {
+            return;
+        }
+        let w = whole(r, &self.g, &self.c);
+        let mut v = self.seen(w);
+        for j in 0..w.3 {
+            for i in 0..w.2 {
+                let Some((a, b, much)) = f((w.0 + i) as f32 + 0.5, (w.1 + j) as f32 + 0.5) else { continue };
+                if !(0. ..1.).contains(&a) || !(0. ..1.).contains(&b) {
+                    continue;
+                }
+                let k = (b * s.h as f32) as i32 * s.w + (a * s.w as f32) as i32;
+                if let Some(Some(c)) = s.dots.get(k as usize) {
+                    let to = &mut v[(j * w.2 + i) as usize];
+                    *to = melt(*to, *c, much);
+                }
+            }
+        }
+        self.lay(r, &v);
+    }
+    /// What was drawn since `before`, in `r`, comes from (dx, dy) away and out of nothing.
+    fn arrive(&mut self, r: R, before: &(Canvas, Buffer), t: f32, (dx, dy): (i32, i32)) {
+        let t = out(t);
+        let (dx, dy) = ((dx as f32 * (1. - t)) as i32, (dy as f32 * (1. - t)) as i32);
+        let top = r.1.min(2 * self.g.ch / self.g.p);
+        let r = (r.0 - 6, r.1.max(top), r.2 + 14, r.3 + 8);
+        let w = whole(r, &self.g, &self.c);
+        let (new, old) = (self.seen(w), seen(&before.0, &before.1, &self.d.pal, &self.g, w));
+        let v: Vec<Rgb> = (0..w.2 * w.3)
+            .map(|i| {
+                let (x, y) = (i % w.2 - dx, i / w.2 - dy);
+                let i = i as usize;
+                if x < 0 || y < 0 || x >= w.2 || y >= w.3 {
+                    return old[i];
+                }
+                melt(old[i], new[(y * w.2 + x) as usize], t)
+            })
+            .collect();
+        self.lay(r, &v);
+    }
+    /// An icon of any size, at a place between our pixels: as fine as the terminal draws.
+    fn stamp(&mut self, x: f32, y: f32, k: f32, g: &Icon) {
+        let gp = self.g.p;
+        let n = g.n as i32;
+        let side = (n + 2) as f32 * k;
+        let r = (x.floor() as i32, y.floor() as i32, side.ceil() as i32 + 1, side.ceil() as i32 + 1);
+        let w = whole(r, &self.g, &self.c);
+        if self.c.still || w.2 <= 0 || w.3 <= 0 {
+            return;
+        }
+        let map = tones(self.paper);
+        let on = |i: i32, j: i32| i >= 0 && j >= 0 && i < n && j < n && g.p[(j * n + i) as usize] >= 0;
+        let below = self.seen(w);
+        let (pw, ph) = (w.2 * gp, w.3 * gp);
+        let mut v: Vec<Rgb> = Vec::with_capacity((pw * ph) as usize);
+        for j in 0..ph {
+            for i in 0..pw {
+                let a = (((w.0 as f32 + (i as f32 + 0.5) / gp as f32) - x) / k).floor() as i32 - 1;
+                let b = (((w.1 as f32 + (j as f32 + 0.5) / gp as f32) - y) / k).floor() as i32 - 1;
+                let l = if on(a, b) {
+                    Some(map[g.p[(b * n + a) as usize] as usize])
+                } else if self.paper && (on(a - 1, b) || on(a + 1, b) || on(a, b - 1) || on(a, b + 1)) {
+                    Some(TOP)
+                } else {
+                    None
+                };
+                v.push(l.map_or(below[(j / gp * w.2 + i / gp) as usize], |l| self.d.pal[l as usize]));
+            }
+        }
+        self.clear(r);
+        self.c.photo(w, &Photo { w: pw, h: ph, ..photo(&v, pw, ph) }, (pw, ph));
+    }
+}
+
+/// A window by itself, as it is now, and where it stands.
+pub fn snap(d: &Desk, i: usize) -> (Sheet, R) {
+    let (s, r, _) = alone(d, i, d.front() == Some(i));
+    (s, r)
+}
+fn alone(d: &Desk, i: usize, front: bool) -> (Sheet, R, Vec<Hit>) {
+    let (g, look) = (d.geo, d.store.config.look());
+    let mut c = g.canvas();
+    c.a.fill(motion::NONE);
+    let w = &d.wins[i];
+    let mut p = Pen {
+        c,
+        buf: Buffer::empty(Rect::new(0, 0, g.cols as u16, g.rows as u16)),
+        hits: vec![],
+        g,
+        paper: d.store.config.paper(),
+        round: look.corners == "round",
+        caps: look.letters == "capitals",
+        glass: 0,
+        before: None,
+        d,
+    };
+    window(&mut p, w, front);
+    let r = frame_of(w, &g);
+    (sheet(&p.c, &p.buf, &d.pal, &g, r), r, p.hits)
+}
+fn frame_of(w: &Win, g: &Geo) -> R {
+    (
+        (w.x * g.cw + w.off.0).div_euclid(g.p),
+        (w.y * g.ch + w.off.1).div_euclid(g.p),
+        w.w * g.cw / g.p,
+        w.h * g.ch / g.p,
+    )
+}
+/// A window that comes.
+fn come(p: &mut Pen, i: usize, front: bool, c: &Come) {
+    let (s, to, hits) = alone(p.d, i, front);
+    let t = part(c.begun, c.ms());
+    p.hits.extend(hits);
+    match c.way {
+        Way::Open => {
+            let (r, f) = motion::scaled(c.from, to, over(t));
+            p.blit(r, &s, |x, y| f(x, y).map(|v| (v.0, v.1, (t * 3.).min(1.))));
+        }
+        Way::Show if p.d.store.config.dock.place == "bottom" => {
+            let (r, f) = motion::genie(to, c.from, 1. - t);
+            p.blit(r, &s, f);
+        }
+        _ => {
+            let (r, f) = motion::scaled(c.from, to, out(t));
+            p.blit(r, &s, f);
+        }
+    }
 }
 
 pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
     let g = d.geo;
     let (paper, look) = (d.store.config.paper(), d.store.config.look().clone());
     if d.paper.is_none() {
+        d.canvas.still = false;
         let mut c = g.canvas();
         wallpaper(&mut c, &look.wallpaper, &look.word, paper);
         if look.wallpaper == "picture" && !look.picture.is_empty() {
@@ -144,6 +335,23 @@ pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
         c.chars = None;
         d.paper = Some(c);
     }
+    // another space: its windows push the ones that were there out at the side
+    let mut offs = vec![];
+    let mut gone = vec![];
+    if let Some((old, since)) = d.slide {
+        let far = g.cols * g.cw;
+        let way = if d.space > old { far } else { -far };
+        let on = (way as f32 * out(part(since, motion::SLIDE))) as i32;
+        for (i, w) in d.wins.iter_mut().enumerate().filter(|(_, w)| !w.hidden) {
+            if w.space == old || w.space == d.space {
+                offs.push((i, w.off));
+                w.off.0 += if w.space == old { -on } else { way - on };
+            }
+            if w.space == old {
+                gone.push(i);
+            }
+        }
+    }
     let mut c = std::mem::take(&mut d.canvas);
     c.copy(d.paper.as_ref().unwrap());
     let mut p = Pen {
@@ -154,6 +362,8 @@ pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
         paper,
         round: look.corners == "round",
         caps: look.letters == "capitals",
+        glass: if g.pixels { match look.glass.as_str() { "off" => 0, "all" => 2, _ => 1 } } else { 0 },
+        before: None,
         d,
     };
     let here = d.here();
@@ -163,42 +373,93 @@ pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
     if let Some(i) = alone {
         cursor = focus(&mut p, &d.wins[i]);
     } else {
+        for i in gone {
+            window(&mut p, &d.wins[i], false);
+        }
         for i in here {
-            cursor = window(&mut p, &d.wins[i], Some(i) == front); // only the one in front has one, and it comes last
+            match d.comes.iter().find(|c| c.id == d.wins[i].id) {
+                Some(k) => {
+                    come(&mut p, i, Some(i) == front, k);
+                    cursor = None;
+                }
+                None => cursor = window(&mut p, &d.wins[i], Some(i) == front), // only the one in front has one, and it comes last
+            }
+        }
+        for k in &d.ghosts {
+            let t = part(k.begun, k.ms());
+            match k.go {
+                Go::Hide(to, true) => {
+                    let (r, f) = motion::genie(k.r, to, t);
+                    p.blit(r, &k.sheet, f);
+                }
+                Go::Hide(to, _) => {
+                    let (r, f) = motion::scaled(k.r, to, both(t));
+                    p.blit(r, &k.sheet, f);
+                }
+                Go::Close => {
+                    // it falls to dust
+                    let (x, y, w, h) = k.r;
+                    let by = |v: i32| (v as f32 * 0.05 * out(t)) as i32;
+                    let (r, f) = motion::scaled(k.r, (x + by(w), y + by(h), w - 2 * by(w), h - 2 * by(h)), 1.);
+                    p.blit(r, &k.sheet, |x, y| f(x, y).filter(|_| crate::canvas::bayer((x / 2.) as i32, (y / 2.) as i32) > t));
+                }
+                Go::Fade(..) => {}
+            }
         }
         if d.dock_seen() {
             dock(&mut p);
         }
         bar(&mut p);
     }
-    for z in &d.zooms {
-        let t = (z.begun.elapsed().as_millis() as f32 / ZOOM_MS).min(1.);
-        let t = 1. - (1. - t).powi(3);
-        let mix = |a: i32, b: i32, unit: i32| {
-            ((a as f32 + (b - a) as f32 * t) * unit as f32) as i32 / g.p
-        };
-        let (a, b) = (z.from, z.to);
-        p.c.frame(
-            mix(a.0, b.0, g.cw),
-            mix(a.1, b.1, g.ch),
-            mix(a.2, b.2, g.cw).max(4),
-            mix(a.3, b.3, g.ch).max(4),
-            if paper { TOP } else { TEXT },
-        );
+    for k in &d.ghosts {
+        if let Go::Fade(dx, dy) = k.go {
+            let t = part(k.begun, k.ms());
+            let (x, y, w, h) = k.r;
+            let (dx, dy) = ((dx as f32 * t) as i32, (dy as f32 * t) as i32);
+            let (r, f) = motion::scaled((x + dx, y + dy, w, h), k.r, 0.);
+            p.blit(r, &k.sheet, |x, y| f(x, y).map(|v| (v.0, v.1, 1. - t)));
+        }
     }
-    match &d.mode {
-        Mode::Menu { open, at } => menu(&mut p, *open, *at),
-        Mode::Control { at } => control(&mut p, *at),
-        Mode::Search { text, at } => search(&mut p, text, *at),
-        _ => {}
+    let lively = d.lively();
+    let coming = part(d.panel_since, motion::PANEL);
+    if lively && coming < 1. && !matches!(d.mode, Mode::Plain | Mode::Dock { .. } | Mode::Arrange) {
+        p.before = Some((p.c.twin(), p.buf.clone()));
     }
-    if let Some((t, _)) = &d.note {
+    let (r, from) = match &d.mode {
+        Mode::Menu { open, at } => (Some(menu(&mut p, *open, *at)), (0, -8)),
+        Mode::Control { at } => (Some(control(&mut p, *at)), (16, -4)),
+        Mode::Search { text, at } => (Some(search(&mut p, text, *at)), (0, -12)),
+        Mode::Icon { n, at } => (icon_menu(&mut p, *n, *at), (0, 8)),
+        _ => (None, (0, 0)),
+    };
+    if let (Some(r), Some(b)) = (r, p.before.take()) {
+        p.arrive(r, &b, coming, from);
+    }
+    let panel = r;
+    let mut noted = None;
+    if let Some((t, since)) = &d.note {
         let t: String = t.chars().take(((p.c.w - 24) / 6) as usize).collect();
         let w = wide(&t) + 16;
         let y = 2 * g.ch / g.p + 6;
         let r = (p.c.w - w - 8, y, w, 17);
+        let come = part(*since, motion::PANEL);
+        let before = (lively && come < 1.).then(|| (p.c.twin(), p.buf.clone()));
         p.float(r);
         p.c.text(r.0 + 8, y + 5, &t, TOP);
+        if let Some(b) = before {
+            p.arrive(r, &b, come, (18, 0));
+        }
+        noted = Some(r);
+    }
+    // where it was clicked, or a program begins: a few pixels fly off
+    for (at, since) in &d.sparks {
+        let t = part(*since, motion::SPARK);
+        for i in 0..9 {
+            let (a, far) = (i as f32 * 0.698 + crate::canvas::hash(i, at.0, 3), 5. + 13. * crate::canvas::hash(i, at.1, 7));
+            let (x, y) = (at.0 as f32 / g.p as f32 + a.cos() * far * out(t), at.1 as f32 / g.p as f32 + a.sin() * far * out(t) + 6. * t * t);
+            let n = if t < 0.55 { 2 } else { 1 };
+            p.c.rect(x as i32, y as i32, n, n, if i % 3 == 0 { TEXT } else { TOP });
+        }
     }
     if !matches!(d.mode, Mode::Plain) {
         cursor = None;
@@ -222,6 +483,11 @@ pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
     }
     let Pen { c, buf, hits, .. } = p;
     d.hits = hits;
+    d.panel_at = panel;
+    d.note_at = noted;
+    for (w, off) in offs {
+        d.wins[w].off = off;
+    }
     let out = s.frame(&c, buf, &d.pal, look.lines, soft, cursor);
     d.canvas = c;
     out
@@ -264,7 +530,7 @@ fn focus(p: &mut Pen, w: &Win) -> Option<Cursor> {
 }
 
 /// What one wants to change quickly, and how the machine is.
-fn control(p: &mut Pen, at: usize) {
+fn control(p: &mut Pen, at: usize) -> R {
     let all = p.d.controls();
     let plain = p.c.plain();
     let (w, tw, th, gap) = (
@@ -292,59 +558,51 @@ fn control(p: &mut Pen, at: usize) {
     }
     p.float(r);
     p.hit(r, Act::Nothing);
+    let since = p.d.panel_since.elapsed().as_secs_f32() * 1000.;
     for (i, it) in all.iter().enumerate() {
         let (x, y) = (
             r.0 + 6 + i as i32 % 2 * (tw + gap),
             r.1 + if plain { 8 } else { 6 } + i as i32 / 2 * (th + gap),
         );
         let (here, on) = (i == at, it.icon == "on");
-        let fill = if on { SEL } else { GROUND };
+        let act = Act::Control(i);
+        let (mut a, mut b) = if on { (GROUND, GROUND) } else { (TOP, if p.paper { QUIET } else { TEXT }) };
         if plain {
-            p.c.rect(
-                x,
-                y,
-                tw,
-                th,
-                if on {
-                    SEL
-                } else if here {
-                    DEEP
-                } else {
-                    GROUND
-                },
-            );
+            p.c.rect(x, y, tw, th, if on { SEL } else if here { DEEP } else { GROUND });
+            if here {
+                p.c.text(x, y + 1, ">", if on { GROUND } else { TOP });
+            }
         } else {
-            p.c.field(
-                x,
-                y,
-                tw,
-                th,
-                fill,
-                if here {
-                    TOP
-                } else if p.paper {
-                    TOP
-                } else {
-                    QUIET
-                },
-                p.round,
-            );
+            // they come one after the other, and give way under the finger
+            let come = if p.d.lively() { ((since - i as f32 * 20.) / 170.).clamp(0., 1.) } else { 1. };
+            let less = ((1. - over(come)) * 14.) as i32 + (p.pressed(&act) * 2.5).round() as i32;
+            let (x, y, tw, th) = (x + less, y + less / 2, tw - 2 * less, th - less / 2 * 2);
+            let edge = if here || p.at(&act) || p.paper { TOP } else { QUIET };
+            let flip = p.d.flips.iter().rev().find(|f| f.0 == i).map(|f| out(part(f.1, motion::FLIP)));
+            p.c.field(x, y, tw, th, if on && flip.is_none() { SEL } else { GROUND }, edge, p.round);
+            if let Some(t) = flip.filter(|_| on) {
+                // the colour runs in from the left
+                p.c.rect(x + 1, y + 2, ((tw - 2) as f32 * t) as i32, th - 4, SEL);
+                if t < 0.5 {
+                    (a, b) = (TOP, TOP);
+                }
+            } else if let Some(t) = flip.filter(|_| it.what != Do::Command("settings")) {
+                let w = ((tw - 2) as f32 * (1. - t)) as i32;
+                p.c.rect(x + 1, y + 2, w, th - 4, if p.paper { LIFT } else { DEEP });
+            }
+            if here {
+                p.c.frame(x + 3, y + 3, tw - 6, th - 6, if on { GROUND } else { TOP });
+            }
+            if come < 0.5 {
+                p.hit((x, y, tw, th), act);
+                continue;
+            }
         }
-        if here && plain {
-            p.c.text(x, y + 1, ">", if on { GROUND } else { TOP });
-        } else if here {
-            p.c.frame(x + 3, y + 3, tw - 6, th - 6, if on { GROUND } else { TOP });
-        }
-        let (a, b) = if on {
-            (GROUND, GROUND)
-        } else {
-            (TOP, if p.paper { QUIET } else { TEXT })
-        };
         let cut = |t: &str| t.chars().take(14).collect::<String>();
         let (n, l) = (p.say(&cut(&it.name)), p.say(&cut(&it.line)));
         p.c.text(x + 8, y + if plain { 1 } else { 7 }, &n, a);
         p.c.text(x + 8, y + if plain { 9 } else { 17 }, &l, b);
-        p.hit((x, y, tw, th), Act::Control(i));
+        p.hit((x, y, tw, th), act);
     }
     let mut y = r.1 + if plain { 9 } else { 10 } + down * (th + gap);
     for (name, v, value) in meters {
@@ -375,19 +633,18 @@ fn control(p: &mut Pen, at: usize) {
     }
     let foot: String = p.d.host.chars().take(32).collect();
     p.c.text(r.0 + 8, y, &foot, if p.paper { QUIET } else { TEXT });
+    r
 }
 
 fn window(p: &mut Pen, w: &Win, front: bool) -> Option<Cursor> {
     let g = p.g;
     let look = p.d.store.config.look();
-    let (x, y) = (
-        (w.x * g.cw + w.off.0).div_euclid(g.p),
-        (w.y * g.ch + w.off.1).div_euclid(g.p),
-    );
-    let (ww, h) = (w.w * g.cw / g.p, w.h * g.ch / g.p);
+    let (x, y, ww, h) = frame_of(w, &g);
     let bar = 2 * g.ch / g.p - 1;
     let r = (x, y, ww, h);
-    p.clear(r);
+    if p.glass < 2 {
+        p.clear(r);
+    }
     p.shadow(r);
     let term = matches!(w.inside, Inside::Shell(_));
     let inside = if term { TERM } else { GROUND };
@@ -398,7 +655,12 @@ fn window(p: &mut Pen, w: &Win, front: bool) -> Option<Cursor> {
     } else {
         QUIET
     };
-    p.c.field(x, y, ww, h, inside, edge, p.round);
+    let glass = p.glass == 2 && term;
+    if glass {
+        p.pane(r, TERM, Some(edge), 0.80);
+    } else {
+        p.c.field(x, y, ww, h, inside, edge, p.round);
+    }
     p.hit(r, Act::Inside(w.id));
     // the edges, a little wider than they look
     for (r, l, q, b) in [
@@ -455,7 +717,8 @@ fn window(p: &mut Pen, w: &Win, front: bool) -> Option<Cursor> {
         .enumerate()
     {
         let (i, bx) = (i as i32, bx(i as i32));
-        let over = p.d.over.as_ref() == Some(&act);
+        let any = [Act::Close(w.id), Act::Hide(w.id), Act::Full(w.id)].iter().any(|a| p.at(a));
+        let over = if plain { p.at(&act) } else { any }; // near one of them, all say what they do
         if plain {
             if front {
                 p.c.text(
@@ -503,9 +766,21 @@ fn window(p: &mut Pen, w: &Win, front: bool) -> Option<Cursor> {
     match &w.inside {
         Inside::Shell(t) => {
             let (ix, iy) = inner(w, &g);
-            return t
-                .draw(&mut p.buf, ix, iy, w.w - 2, w.h - 3, &p.d.colors)
-                .filter(|_| front);
+            let k = t.draw(&mut p.buf, ix, iy, w.w - 2, w.h - 3, &p.d.colors);
+            if glass {
+                // the shell's own ground is left out, so that the pane is seen
+                let bg = p.d.colors.bg;
+                let bg = Color::Rgb(bg[0], bg[1], bg[2]);
+                for j in iy.max(0)..(iy + w.h - 3).min(g.rows) {
+                    for i in ix.max(0)..(ix + w.w - 2).min(g.cols) {
+                        let c = &mut p.buf[(i as u16, j as u16)];
+                        if c.bg == bg {
+                            c.bg = Color::Reset;
+                        }
+                    }
+                }
+            }
+            return k.filter(|_| front);
         }
         Inside::Settings { tab, row, catching } => settings_page(
             p,
@@ -554,6 +829,9 @@ fn folder(p: &mut Pen, id: u64, f: &Files, (x, y, w, h): R, front: bool) {
     for (k, e) in f.all.iter().enumerate().skip(first * cols as usize).take(fit * cols as usize) {
         let (i, j) = (k as i32 % cols, k as i32 / cols - first as i32);
         let (cx, cy) = (x + i * wide_one + wide_one / 2, top + j * step);
+        if p.at(&Act::Row(id, k)) && !plain {
+            p.c.field(cx - 21, cy - 4, 42, 38, if p.paper { LIFT } else { DEEP }, if p.paper { LIFT } else { DEEP }, p.round);
+        }
         p.c.icon(cx - 16, cy, &icon(e.icon), 1, p.paper);
         let most = ((wide_one - 6) / 6) as usize;
         let long = e.name.chars().count() > most;
@@ -585,22 +863,44 @@ fn web(p: &mut Pen, w: &Win, t: &Page, alone: bool) {
     let ink = if p.paper { TOP } else { TEXT };
     for (i, right) in [(0, false), (1, true)] {
         let bx = x + 6 + i * 16;
+        if p.at(&Act::Web(w.id, i as u8)) {
+            p.c.field(bx - 3, y + 2, 15, 13, if p.paper { LIFT } else { DEEP }, if p.paper { LIFT } else { DEEP }, p.round);
+        }
         for k in 0..5 {
             p.c.rect(if right { bx + 4 + k } else { bx + 4 - k }, y + 4 + k, 1, 9 - 2 * k, ink);
         }
         p.hit((bx - 4, y, 16, TOOLS), Act::Web(w.id, i as u8));
     }
-    // again: a ring with a gap and a point
+    // again: a round arrow; while it loads: a cross that ends it
     let bx = x + 38;
-    p.c.frame(bx, y + 4, 9, 9, ink);
-    p.c.rect(bx + 5, y + 4, 4, 3, if p.paper { GROUND } else { LIFT });
-    for k in 0..3 {
-        p.c.rect(bx + 5 + k, y + 2 + k, 1, 5 - 2 * k, ink);
+    if p.at(&Act::Web(w.id, 2)) {
+        p.c.field(bx - 3, y + 2, 15, 13, if p.paper { LIFT } else { DEEP }, if p.paper { LIFT } else { DEEP }, p.round);
+    }
+    let sign = if t.busy {
+        [".........", ".##...##.", "..##.##..", "...###...", "...###...", "..##.##..", ".##...##.", "........."]
+    } else {
+        ["..####..#", ".#....#.#", "#......##", "#....####", "#........", "#.......#", ".#.....#.", "..#####.."]
+    };
+    for (j, row) in sign.iter().enumerate() {
+        for (i, _) in row.bytes().enumerate().filter(|d| d.1 == b'#') {
+            p.c.dot(bx + i as i32, y + 4 + j as i32, ink);
+        }
+    }
+    if t.busy {
+        // a light that runs along under the address
+        let long = r.2 / 4;
+        let t = (p.d.begun.elapsed().as_millis() % 1300) as f32 / 1300.;
+        let a = (both(t) * (r.2 + long) as f32) as i32 - long;
+        let (a, b) = (a.max(0), (a + long).min(r.2));
+        p.c.rect(x + a, y + TOOLS - 2, b - a, 2, if p.paper { TOP } else { TEXT });
     }
     p.hit((bx - 4, y, 16, TOOLS), Act::Web(w.id, 2));
     let (ax, aw) = (x + 54, r.2 - 60);
     p.c.field(ax, y + 2, aw, 13, GROUND, if t.typing.is_some() { TOP } else { QUIET }, p.round);
     p.hit((ax, y, aw, TOOLS), Act::Web(w.id, 3));
+    if p.at(&Act::Web(w.id, 3)) && t.typing.is_none() {
+        p.c.field(ax, y + 2, aw, 13, GROUND, TOP, p.round);
+    }
     let room = ((aw - 20) / 6).max(1) as usize;
     let url = t.url.trim_start_matches("https://").trim_start_matches("www.").trim_end_matches('/');
     match &t.typing {
@@ -649,8 +949,12 @@ fn bar(p: &mut Pen) {
     let h = 2 * g.ch / g.p;
     let w = p.c.w;
     let y = (h - 7) / 2;
-    p.clear((0, 0, w, h - 1));
-    p.c.rect(0, 0, w, h, GROUND);
+    if p.glass > 0 {
+        p.pane((0, 0, w, h), GROUND, None, 0.60);
+    } else {
+        p.clear((0, 0, w, h - 1));
+        p.c.rect(0, 0, w, h, GROUND);
+    }
     if p.paper {
         p.c.rect(0, h - 1, w, 1, TOP);
     }
@@ -683,6 +987,8 @@ fn bar(p: &mut Pen) {
         let ww = wide(&t);
         if open == Some(i) {
             p.c.rect(x - 1, 0, ww + 10, h - 1, SEL);
+        } else if p.at(&Act::Bar(i)) && !p.c.plain() {
+            p.c.field(x, 1, ww + 8, h - 3, if p.paper { LIFT } else { DEEP }, if p.paper { LIFT } else { DEEP }, p.round);
         }
         p.c.text(
             x + 4,
@@ -732,6 +1038,8 @@ fn bar(p: &mut Pen) {
         let open = matches!(d.mode, Mode::Control { .. });
         if open {
             p.c.rect(r - 4, 0, 20, h - 1, SEL);
+        } else if p.at(&Act::Center) && !p.c.plain() {
+            p.c.field(r - 4, 1, 20, h - 3, if p.paper { LIFT } else { DEEP }, if p.paper { LIFT } else { DEEP }, p.round);
         }
         let l = if open { GROUND } else { TOP };
         if p.c.plain() {
@@ -767,7 +1075,7 @@ fn bar(p: &mut Pen) {
             } else if d.space == i as usize {
                 p.c.rect(sx, y, 6, 7, if p.paper { TOP } else { TEXT });
             } else {
-                p.c.frame(sx, y, 6, 7, QUIET);
+                p.c.frame(sx, y, 6, 7, if p.at(&Act::Space(i as usize)) { TOP } else { QUIET });
                 if used {
                     p.c.rect(sx + 2, y + 2, 2, 3, QUIET);
                 }
@@ -784,106 +1092,192 @@ fn dock(p: &mut Pen) {
     let n = apps.len() as i32;
     // the trash stands apart
     let apart = |id: &String| d.store.config.apps[id].command == "@trash";
-    let gap = 8 * apps.iter().any(apart) as i32;
-    let long = n * 42 + 6 + gap;
+    let last = apps.iter().position(apart).is_some_and(|i| i as i32 == n - 1);
+    let gap = 8 * last as i32;
     let front = d.front().map(|i| d.wins[i].icon.clone());
     let up = c.place != "bottom";
     let bar = 2 * p.g.ch / p.g.p;
-    if n == 0 || long > if up { p.c.h - bar } else { p.c.w } {
+    let rest = n * 42 + 6 + gap;
+    if n == 0 || rest > if up { p.c.h - bar } else { p.c.w } {
         return;
     }
-    let (x, y) = match c.place.as_str() {
-        "left" => (3, bar + (p.c.h - bar - long) / 2),
-        "right" => (p.c.w - 47, bar + (p.c.h - bar - long) / 2),
-        _ => ((p.c.w - long) / 2, p.c.h - 48),
-    };
-    let r = if up {
-        (x, y, 44, long)
-    } else {
-        (x, y, long, 44)
-    };
-    p.clear(r);
-    if c.frame {
-        if p.paper {
-            p.shadow(r);
-        }
-        let edge = if p.paper { TOP } else { TEXT };
-        p.c.field(
-            r.0,
-            r.1,
-            r.2,
-            r.3,
-            if p.paper { GROUND } else { LIFT },
-            edge,
-            p.round,
-        );
+    // as it is at rest: where each one begins
+    let first = if up { bar + (p.c.h - bar - rest) / 2 } else { (p.c.w - rest) / 2 };
+    let base = |i: usize| (first + 3 + i as i32 * 42 + if last && i as i32 == n - 1 { gap } else { 0 }) as f32;
+    // the pointer makes the ones near it larger; they push the others aside, and stay under it themselves
+    let hand = (if up { d.pointer.1 } else { d.pointer.0 }) as f32 / p.g.p as f32;
+    let size: Vec<f32> = (0..apps.len())
+        .map(|i| {
+            let far = (hand - base(i) - 21.).abs() / 42. / 2.6;
+            let near = if far < 1. { (far * std::f32::consts::FRAC_PI_2).cos().powi(2) } else { 0. };
+            let z = 1. + c.grow.clamp(0, 150) as f32 / 100. * d.swell * near;
+            // sixteenths: so that a small step of the hand does not change everything
+            (z * 16.).round() / 16.
+        })
+        .collect();
+    let left: f32 = (0..apps.len()).map(|i| 42. * (size[i] - 1.) * ((hand - base(i)) / 42.).clamp(0., 1.)).sum();
+    let mut place = vec![];
+    let mut more = -left;
+    for (i, z) in size.iter().enumerate() {
+        place.push(base(i) + more);
+        more += 42. * (z - 1.);
     }
-    p.hit(r, Act::Nothing);
-    let chosen = if let Mode::Dock { at } = d.mode {
-        Some(at)
-    } else {
-        None
+    let (from, to) = (place[0] as i32 - 3, (place[apps.len() - 1] + 42. * size[apps.len() - 1]) as i32 + 3);
+    let (x, y) = match c.place.as_str() {
+        "left" => (3, from),
+        "right" => (p.c.w - 47, from),
+        _ => (from, p.c.h - 48),
     };
+    let r = if up { (x, y, 44, to - from) } else { (x, y, to - from, 44) };
+    if c.frame {
+        let edge = if p.paper { TOP } else { TEXT };
+        let fill = if p.paper { GROUND } else { LIFT };
+        if p.glass > 0 {
+            if p.paper {
+                p.shadow(r);
+            }
+            p.pane(r, fill, Some(edge), 0.50);
+        } else {
+            p.clear(r);
+            if p.paper {
+                p.shadow(r);
+            }
+            p.c.field(r.0, r.1, r.2, r.3, fill, edge, p.round);
+        }
+    } else {
+        p.clear(r);
+    }
+    p.hit(r, Act::Tray);
+    let chosen = match d.mode {
+        Mode::Dock { at } => Some(at),
+        Mode::Icon { n, .. } => Some(n),
+        _ => None,
+    };
+    let mut names = vec![];
     for (i, id) in apps.iter().enumerate() {
         let a = &d.store.config.apps[id];
-        let k = i as i32 * 42 + 3 + if apart(id) { gap } else { 0 };
-        let (ix, iy) = if up { (x + 1, y + k) } else { (x + k, y + 1) };
+        let (at, z) = (place[i], size[i]);
+        let wide_one = (42. * z).round() as i32;
+        let k = at.round() as i32;
+        let (ix, iy) = if up { (x + 1, k) } else { (k, y + 1) };
+        let (cell_w, cell_h) = if up { (42, wide_one) } else { (wide_one, 42) };
         let on = chosen == Some(i);
-        if apart(id) && i > 0 {
+        if last && i as i32 == n - 1 && i > 0 {
             let l = if p.paper { TOP } else { QUIET };
+            let (s, long) = (if p.paper { 0 } else { 6 }, if p.paper { 44 } else { 32 });
             if up {
-                p.c.rect(x + if p.paper { 0 } else { 6 }, iy - 5, if p.paper { 44 } else { 32 }, 1, l);
+                p.c.rect(x + s, iy - 5, long, 1, l);
             } else {
-                p.c.rect(ix - 5, y + if p.paper { 0 } else { 6 }, 1, if p.paper { 44 } else { 32 }, l);
+                p.c.rect(ix - 5, y + s, 1, long, l);
             }
         }
         // on paper the one in front is turned over
         let ink = p.paper && !on && front.as_ref() == Some(&a.icon);
         if ink {
-            p.c.rect(ix + 1, iy + 1, 40, 40, TOP);
+            p.c.rect(ix + 1, iy + 1, cell_w - 2, cell_h - 2, TOP);
         }
         if on {
-            p.c.field(
-                ix + 1,
-                iy + 1,
-                40,
-                40,
-                if p.paper { DEEP } else { DEEP },
-                TOP,
-                p.round,
-            );
+            p.c.field(ix + 1, iy + 1, cell_w - 2, cell_h - 2, DEEP, TOP, p.round);
         }
-        p.c.icon(ix + 5, iy + 3, &icon(&a.icon), 1, p.paper);
         if d.wins.iter().any(|w| w.icon == a.icon) {
-            p.c.rect(ix + 19, iy + 38, 4, 2, if ink { GROUND } else { TOP });
+            p.c.rect(ix + cell_w / 2 - 2, iy + if up { cell_h - 4 } else { 38 }, 4, 2, if ink { GROUND } else { TOP });
         }
-        p.hit((ix, iy, 42, 42), Act::Dock(i));
-        if on || (c.labels && d.over == Some(Act::Dock(i))) {
+        // a program that starts hops twice, one that is pressed gives way
+        let hop = d.hops.iter().rev().find(|h| h.0 == a.icon).map_or(0., |h| {
+            let t = part(h.1, motion::HOP);
+            (t * std::f32::consts::TAU).sin().abs() * (1. - t) * 13.
+        });
+        let held = p.pressed(&Act::Dock(i));
+        let z2 = z * (1. - 0.16 * held);
+        let g = icon(&a.icon);
+        let side = 34. * z2;
+        let mut top = iy;
+        if p.c.plain() || (z2 == 1. && hop < 0.5) {
+            p.c.icon(ix + 5, iy + 3, &g, 1, p.paper);
+        } else {
+            // it stands on the edge of the screen and grows away from it
+            let (sx, sy) = match c.place.as_str() {
+                "left" => (x as f32 + 5. + hop, at + (wide_one as f32 - side) / 2.),
+                "right" => (x as f32 + 39. - side - hop, at + (wide_one as f32 - side) / 2.),
+                _ => (at + (wide_one as f32 - side) / 2., y as f32 + 37. - side - hop),
+            };
+            p.stamp(sx, sy, z2, &g);
+            top = sy as i32;
+        }
+        let hit = match c.place.as_str() {
+            "left" => (ix, iy, (side as i32 + 8).max(42), wide_one),
+            "right" => (x + 43 - (side as i32 + 8).max(42), iy, (side as i32 + 8).max(42), wide_one),
+            _ => (ix, top.min(iy), wide_one, y + 44 - top.min(iy)),
+        };
+        p.hit(hit, Act::Dock(i));
+        let menu = matches!(d.mode, Mode::Icon { .. });
+        if !menu && (on || (c.labels && d.over == Some(Act::Dock(i)))) {
             let t = p.say(&a.name);
             let w = wide(&t) + 9;
-            let (lx, ly) = match c.place.as_str() {
-                "left" => (x + 50, iy + 14),
-                "right" => (x - w - 6, iy + 14),
-                _ => (ix + 21 - w / 2, y - 17),
-            };
-            p.clear((lx, ly, w, 13));
-            p.c.field(lx, ly, w, 13, SEL, SEL, p.round);
-            p.c.text(lx + 5, ly + 3, &t, GROUND);
+            let grown = (34. * (z - 1.)) as i32;
+            names.push((
+                t,
+                match c.place.as_str() {
+                    "left" => (x + 50 + grown, iy + cell_h / 2 - 7, w, 13),
+                    "right" => (x - w - 6 - grown, iy + cell_h / 2 - 7, w, 13),
+                    _ => (ix + cell_w / 2 - w / 2, y - 17 - (grown - 2).max(0), w, 13),
+                },
+            ));
         }
+    }
+    for (t, r) in names {
+        p.clear(r);
+        p.c.field(r.0, r.1, r.2, r.3, SEL, SEL, p.round);
+        p.c.text(r.0 + 5, r.1 + 3, &t, GROUND);
     }
 }
 
-fn menu(p: &mut Pen, open: usize, at: usize) {
+fn menu(p: &mut Pen, open: usize, at: usize) -> R {
     let menus = p.d.menus();
     let x = 19 + menus[..open].iter().map(|m| wide(m.0) + 10).sum::<i32>();
     let rows = &menus[open].1;
-    let longest =
-        |f: fn(&crate::desk::Item) -> &String| rows.iter().map(|r| wide(f(r))).max().unwrap_or(0);
+    let (w, h) = rows_size(p, rows);
+    let y = 2 * p.g.ch / p.g.p - if p.c.plain() { 3 } else { 1 };
+    let r = (x.min(p.c.w - w), y, w, h);
+    menu_rows(p, r, rows, at);
+    r
+}
+/// What an icon of the dock can do, beside it.
+fn icon_menu(p: &mut Pen, n: usize, at: usize) -> Option<R> {
+    let i = p.hits.iter().find(|h| h.act == Act::Dock(n))?.r;
+    let tray = p.hits.iter().find(|h| h.act == Act::Tray)?.r;
+    let rows = p.d.icon_menu(n);
+    let (w, h) = rows_size(p, &rows);
+    let gap = 8;
+    let (mx, my) = (i.0 + i.2 / 2, i.1 + i.3 / 2);
+    let mut r = match p.d.store.config.dock.place.as_str() {
+        "left" => (tray.0 + tray.2 + gap, my - h / 2, w, h),
+        "right" => (tray.0 - w - gap, my - h / 2, w, h),
+        _ => (mx - w / 2, tray.1.min(i.1) - h - gap, w, h),
+    };
+    r.0 = r.0.clamp(2, (p.c.w - w - 2).max(2));
+    r.1 = r.1.clamp(2 * p.g.ch / p.g.p, (p.c.h - h - 2).max(1));
+    if p.c.plain() {
+        r = (r.0 / 4 * 4, r.1 / 8 * 8, w, h);
+    }
+    menu_rows(p, r, &rows, at);
+    // a tip that shows which icon is meant
+    if p.d.store.config.dock.place == "bottom" && !p.c.plain() {
+        let (y, l) = (r.1 + h, if p.paper { TOP } else { TEXT });
+        for k in 0..5 {
+            p.c.rect(mx - 5 + k, y + k - 1, 11 - 2 * k, 1, l);
+        }
+    }
+    Some(r)
+}
+fn rows_size(p: &Pen, rows: &[crate::desk::Item]) -> (i32, i32) {
+    let longest = |f: fn(&crate::desk::Item) -> &String| rows.iter().map(|r| wide(f(r))).max().unwrap_or(0);
     let w = longest(|r| &r.name) + longest(|r| &r.line).max(0) + 40;
-    let plain = p.c.plain();
-    let step = if plain { 8 } else { 13 };
-    let y = 2 * p.g.ch / p.g.p - if plain { 3 } else { 1 };
-    let r = (x.min(p.c.w - w), y, w, rows.len() as i32 * step + 7);
+    (w, rows.len() as i32 * if p.c.plain() { 8 } else { 13 } + 7)
+}
+fn menu_rows(p: &mut Pen, r: R, rows: &[crate::desk::Item], at: usize) {
+    let (_, y, w, _) = r;
+    let step = if p.c.plain() { 8 } else { 13 };
     p.float(r);
     p.hit(r, Act::Nothing);
     for (i, it) in rows.iter().enumerate() {
@@ -893,29 +1287,14 @@ fn menu(p: &mut Pen, open: usize, at: usize) {
             p.chosen((r.0 + 3, ry, w - 6, step));
         }
         let (n, l) = (p.say(&it.name), p.say(&it.line));
-        p.c.text(
-            r.0 + 10,
-            ry + (step - 7) / 2,
-            &n,
-            if on { GROUND } else { TOP },
-        );
-        p.c.right(
-            r.0 + w - 10,
-            ry + (step - 7) / 2,
-            &l,
-            if on {
-                GROUND
-            } else if p.paper {
-                QUIET
-            } else {
-                TEXT
-            },
-        );
+        p.c.text(r.0 + 10, ry + (step - 7) / 2, &n, if on { GROUND } else { TOP });
+        let quiet = if p.paper { QUIET } else { TEXT };
+        p.c.right(r.0 + w - 10, ry + (step - 7) / 2, &l, if on { GROUND } else { quiet });
         p.hit((r.0, ry, w, step), Act::Item(i));
     }
 }
 
-fn search(p: &mut Pen, text: &str, at: usize) {
+fn search(p: &mut Pen, text: &str, at: usize) -> R {
     let all = p.d.found(text);
     let w = 300.min(p.c.w - 8);
     let plain = p.c.plain();
@@ -981,6 +1360,7 @@ fn search(p: &mut Pen, text: &str, at: usize) {
     if let Some(it) = all.get(at) {
         p.c.icon(x + w - 72, y + 42, &icon(&it.icon), 2, p.paper);
     }
+    r
 }
 
 fn machine(p: &mut Pen, (x, y, w, h): R) {
@@ -1082,7 +1462,7 @@ fn settings_page(
                 ww,
                 13,
                 if on { SEL } else { LIFT },
-                if on { SEL } else { LIFT },
+                if on { SEL } else if p.at(&Act::Tab(id, i)) { TOP } else { LIFT },
                 p.round,
             );
         }
@@ -1134,6 +1514,8 @@ fn settings_page(
                     p.round,
                 );
             }
+        } else if p.at(&Act::Row(id, i)) && !plain {
+            p.c.field(x + 4, ry, list, step - 1, if p.paper { MIST } else { LIFT }, if p.paper { MIST } else { LIFT }, p.round);
         } else if k > 0 && i != row + 1 && !plain {
             p.c.rect(x + 10, ry - 1, list - 12, 1, LIFT);
         }

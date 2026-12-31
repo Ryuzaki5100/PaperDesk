@@ -8,7 +8,10 @@ keeps running when you leave.
 
 - Real shells in windows you can move, size, tile, hide and spread over four spaces
 - Two looks, **night** and **paper**, each with its own color, wallpaper, corners, letters, buttons and shadows
-- Menu bar, dock, search, control center, focus mode, files with a trash, web pages
+- Menu bar, dock, search, control center, focus mode, files with a trash, web pages in the desktop's own colors
+- Windows fly out of the dock and back into it, icons grow under the pointer, bars and menus are of frosted glass.
+  Settings, Look, Glass and Settings, Windows, Animations turn that off
+- Right click or long press on an icon of the dock: its windows, its place, its settings
 - Everything can be done with keys, and everything can be done with the mouse or a finger
 
 Terminals that know the Kitty graphics protocol (Ghostty, rootshell, Kitty, WezTerm) show the pixel pictures. All others
@@ -60,7 +63,7 @@ Nix says. `desk export` writes it as Nix, to copy into your own configuration.
 ### Download instead of compile
 
 GitHub builds every change on master for aarch64-linux (Raspberry Pi), x86_64-linux and aarch64-darwin and keeps the
-newest build in a binary cache. Tell Nix about it once, in `/etc/nix/nix.conf`:
+last 40 versions in a binary cache. Tell Nix about it once, in `/etc/nix/nix.conf`:
 
 ```
 extra-substituters = https://ryuzaki5100.github.io/PaperDesk

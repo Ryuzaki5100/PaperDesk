@@ -77,6 +77,14 @@ was = [l for l in t.text().split("\n")[1:] if " x  -  +" in l]
 t.size(70, 24); t.wait(.8); check("smaller screen", has("Desk")); t.size(20, 8); t.wait(.5); t.size(120, 40); t.wait(.8)
 check("a small screen for a moment changes no window", was == [l for l in t.text().split("\n")[1:] if " x  -  +" in l] and has("alive"))
 
+key("\x1bo", .3); key("\x1b[C\x1b[A", .3); check("an icon says what it can do", has("Take out of the dock") and has("New window"))
+key("\x1b[B" * 9, .1); key("\x1b\x1b", .3); key("\x1b", .3); check("Esc closes that", gone("Take out"))
+key("\x1bo", .3); key("\x1b[A", .3)
+for i in range(9):  # the first icon, to the right
+    if "Move right" in t.text(): break
+t.click(*at("Move right")); t.wait(.4); check("icons change places", 'order = ["b-shell", "a-files"' in saved().replace("\n", "").replace("[    ", "["))
+key("\x1b", .3); key("\x1b", .3)
+
 f = open(HOME + "/config/nix.toml", "w"); f.write('[bar]\ndate = false\n'); f.close()
 time.sleep(2.2); t.wait(.8); check("a change by Nix is taken while it runs", not re.search(r"\d [A-Z][a-z][a-z] ", t.text().split("\n")[0]))
 
@@ -87,4 +95,16 @@ p = re.search(r"/\S+", desk("export").stdout); check("written as Nix", p and "pa
 v = Eye(100, 30, home=HOME, desk=DESK); v.wait(1.5); check("a second terminal takes over", u.over or u.wait(1) or u.over)
 desk("stop"); v.wait(1); check("stopped", v.over and desk("status").stdout == "not running\n")
 log = open(HOME + "/s.log").read(); check("no complaints", not log); print(log[-2000:], end="")
+
+# with pixels: whatever moves comes to rest, and then nothing more is sent
+w = Eye(130, 44, (16, 32), home=HOME + "p", desk=DESK, env={"SHELL": "/bin/sh"}); w.wait(2.2)
+rest = w.image().tobytes()
+def quiet():
+    w.wait(1); n = w.bytes; w.wait(.9); return w.bytes - n < 400
+for name, on, off in [("control center", "\x1bi", "\x1b"), ("search", "\0", "\x1b"), ("hide and show", "\x1bm", "\x1bo\x1b[C\r")]:
+    w.send(on); q = quiet(); there = w.image().tobytes() != rest; w.send(off); q &= quiet()
+    check(f"{name}: comes, goes, and all is as it was", q and there and w.image().tobytes() == rest)
+w.move(40, 42); w.wait(.6); grown = w.image().tobytes() != rest; w.move(40, 30); check("the dock grows under the pointer and shrinks", grown and quiet() and w.image().tobytes() == rest)
+w.down(40, 42); w.wait(.8); w.up(40, 42); held = quiet() and w.image().tobytes() != rest; w.send("\x1b"); w.wait(.2); w.send("\x1b"); w.move(40, 30); check("a long press opens the icon's menu", held and quiet() and w.image().tobytes() == rest)
+subprocess.run([DESK, "stop"], env={**ENV, "PAPERDESK_SOCKET": HOME + "p/s"}); log = open(HOME + "p/s.log").read(); check("no complaints with pixels", not log); print(log[-2000:], end="")
 print("all fine" if not bad else f"{bad} bad"); sys.exit(bool(bad))

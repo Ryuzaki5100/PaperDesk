@@ -40,7 +40,7 @@ jobs:
           name: cache-${{ matrix.os }}
           path: cache
           retention-days: 1
-  # only when all three are built and tested; replaces what was there
+  # only when all three are built and tested; the last 40 versions stay, for those who have not moved on yet
   cache:
     if: github.event_name == 'push'
     needs: build
@@ -58,6 +58,21 @@ jobs:
           pattern: cache-*
           path: cache
           merge-multiple: true
+      - name: Keep the versions before this one
+        env:
+          URL: https://ryuzaki5100.github.io/PaperDesk
+        run: |
+          (cd cache && ls *.narinfo) > new
+          code=$(curl -s --retry 3 -o old -w '%{http_code}' "$URL/versions.txt")
+          case $code in 200) ;; 404) : > old ;; *) echo "the old list: $code"; exit 1 ;; esac
+          grep -vxFf new old | head -117 > keep || true
+          while read -r info; do
+            curl -sf --retry 3 -o "cache/$info" "$URL/$info"
+            nar=$(sed -n 's/^URL: //p' "cache/$info")
+            curl -sf --retry 3 -o "cache/$nar" "$URL/$nar"
+          done < keep
+          cat new keep > cache/versions.txt
+          cat cache/versions.txt
       - run: echo '<!doctype html><title>PaperDesk</title><p>The binary cache of <a href="https://github.com/Ryuzaki5100/PaperDesk">PaperDesk</a>.' > cache/index.html
       - uses: actions/upload-pages-artifact@v5
         with:

@@ -17,7 +17,7 @@ const FONT: &[u8] = b"\
 FC18242418 18242418FC 7C08040408 4854545420 043F444020 3C4040207C 1C2040201C 3C4030403C 4428102844 4C9090907C \
 4464544C44 0836414100 00007F0000 0041413608 1008081008 ";
 
-fn glyph(c: char) -> [u8; 5] {
+pub fn glyph(c: char) -> [u8; 5] {
     let hex = |b: u8| if b > b'9' { b - b'A' + 10 } else { b - b'0' };
     let c = match c {
         '–' | '—' => '-',
@@ -69,6 +69,8 @@ pub struct Canvas {
     pub h: i32,
     pub a: Vec<u8>,
     pub chars: Option<Chars>,
+    /// Only letters in the terminal's own cells are new: whatever is drawn here is there already.
+    pub still: bool,
 }
 
 const B4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
@@ -99,9 +101,17 @@ impl Canvas {
             h,
             a: vec![0; (w * h) as usize],
             chars,
+            still: false,
         }
     }
+    /// The same once more.
+    pub fn twin(&self) -> Canvas {
+        Canvas { photos: self.photos.clone(), w: self.w, h: self.h, a: self.a.clone(), chars: None, still: false }
+    }
     pub fn copy(&mut self, o: &Canvas) {
+        if self.still {
+            return;
+        }
         self.a.copy_from_slice(&o.a);
         self.photos.clear();
         if let Some(c) = &mut self.chars {
@@ -110,7 +120,7 @@ impl Canvas {
     }
     #[inline]
     pub fn dot(&mut self, x: i32, y: i32, l: u8) {
-        if x >= 0 && y >= 0 && x < self.w && y < self.h {
+        if !self.still && x >= 0 && y >= 0 && x < self.w && y < self.h {
             self.a[(y * self.w + x) as usize] = l;
         }
     }
@@ -118,6 +128,9 @@ impl Canvas {
         self.a[(y.clamp(0, self.h - 1) * self.w + x.clamp(0, self.w - 1)) as usize]
     }
     pub fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, l: u8) {
+        if self.still {
+            return;
+        }
         let (x0, x1) = (x.clamp(0, self.w), (x + w).clamp(0, self.w));
         for j in y.max(0)..(y + h).min(self.h) {
             if x1 > x0 {
@@ -150,6 +163,9 @@ impl Canvas {
     }
     /// A filled field with a frame; round corners go in steps.
     pub fn field(&mut self, x: i32, y: i32, w: i32, h: i32, fill: u8, edge: u8, round: bool) {
+        if self.still {
+            return;
+        }
         let cut: &[i32] = if !round {
             &[0]
         } else if h < 30 {
@@ -188,6 +204,9 @@ impl Canvas {
         }
     }
     pub fn shade(&mut self, x: i32, y: i32, w: i32, h: i32, l: u8, amount: f32) {
+        if self.still {
+            return;
+        }
         for j in y..y + h {
             for i in x..x + w {
                 if bayer(i, j) < amount {
@@ -200,6 +219,9 @@ impl Canvas {
         self.text_k(x, y, t, l, 1);
     }
     pub fn text_k(&mut self, x: i32, y: i32, t: &str, l: u8, k: i32) {
+        if self.still {
+            return;
+        }
         if let Some(c) = &mut self.chars {
             // from the same place, in the terminal's own letters
             let j = ((y as f32 + 3.5 * k as f32) / c.cell.1) as i32;
@@ -246,7 +268,7 @@ impl Canvas {
         }
     }
     pub fn photo(&mut self, (x, y, w, h): (i32, i32, i32, i32), p: &Photo, show: (i32, i32)) {
-        if self.photos.len() < 200 {
+        if !self.still && self.photos.len() < 200 {
             self.rect(x, y, w, h, PHOTO + self.photos.len() as u8);
             self.photos.push(Photo { x, y, show, ..p.clone() });
         }
@@ -295,11 +317,10 @@ impl Canvas {
     }
     /// An icon: on the light look in ink on paper with an outline, on the dark one in light.
     pub fn icon(&mut self, x: i32, y: i32, g: &Icon, k: i32, paper: bool) {
-        let map = if paper {
-            [TOP, QUIET, LIFT, GROUND]
-        } else {
-            [GROUND, QUIET, TEXT, TOP]
-        };
+        if self.still {
+            return;
+        }
+        let map = tones(paper);
         let n = g.n as i32;
         let on =
             |i: i32, j: i32| i >= 0 && j >= 0 && i < n && j < n && g.p[(j * n + i) as usize] >= 0;
@@ -317,6 +338,15 @@ impl Canvas {
                 }
             }
         }
+    }
+}
+
+/// What an icon's four tones are on each look.
+pub fn tones(paper: bool) -> [u8; 4] {
+    if paper {
+        [TOP, QUIET, LIFT, GROUND]
+    } else {
+        [GROUND, QUIET, TEXT, TOP]
     }
 }
 

@@ -34,6 +34,7 @@ struct Guest {
     /// what of the terminal is known
     cell: (i32, i32),
     pixels: bool,
+    png: bool,
 }
 
 /// So many pictures may be on their way at once: enough to fill the way there and back with one every 12 ms, and no
@@ -108,7 +109,8 @@ pub fn run() -> io::Result<()> {
                     ids += 1;
                     let id = ids;
                     let two = |i: usize| u16::from_le_bytes([d[i], d[i + 1]]) as i32;
-                    let (cols, rows, pixels, fine) = (two(0), two(2), d[4] == 1, d[5] == 1);
+                    let (cols, rows, pixels, fine) = (two(0), two(2), d[4] & 1 == 1, d[5] == 1);
+                    let png = d[4] & 2 != 0;
                     let cell = (two(6), two(8));
                     let _ = s.set_write_timeout(Some(Duration::from_secs(20)));
                     if let Ok(mut from) = s.try_clone() {
@@ -127,12 +129,13 @@ pub fn run() -> io::Result<()> {
                         guest = Some(Guest {
                             id,
                             to: s,
-                            screen: Screen::new(geo),
+                            screen: Screen::new(geo, png),
                             reader,
                             out,
                             trip: Duration::from_millis(100),
                             cell,
                             pixels,
+                            png,
                         });
                     }
                 }
@@ -212,7 +215,7 @@ pub fn run() -> io::Result<()> {
         if let Some(g) = &mut guest {
             // a terminal that never says that a picture is there gets one every now and then all the same
             g.out.retain(|t| t.elapsed() < Duration::from_millis(400));
-            if (desk.dirty || desk.moving()) && g.out.len() < ahead(g.trip) {
+            if (desk.dirty || desk.written || desk.moving()) && g.out.len() < ahead(g.trip) {
                 let extra = std::mem::take(&mut desk.say);
                 let frame = desk.frame(&mut g.screen);
                 g.out.push(Instant::now());
@@ -228,5 +231,5 @@ pub fn run() -> io::Result<()> {
 fn fit(g: &mut Guest, desk: &mut Desk, cols: i32, rows: i32) {
     let geo = Geo::new(cols, rows, g.cell, g.pixels);
     desk.resize(geo, desk.fine, g.cell);
-    g.screen = Screen::new(geo);
+    g.screen = Screen::new(geo, g.png);
 }

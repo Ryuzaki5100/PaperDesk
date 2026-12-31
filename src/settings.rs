@@ -40,6 +40,15 @@ fn pick(path: &str, name: &str, line: &str, v: &[(&str, &str)]) -> Row {
         kind: Kind::Choice(v),
     }
 }
+fn pick_number(path: &str, name: &str, line: &str, v: &[(i64, &str)]) -> Row {
+    let v = v.iter().map(|(a, b)| (Value::from(*a), b.to_string())).collect();
+    Row {
+        path: path.into(),
+        name: name.into(),
+        line: line.into(),
+        kind: Kind::Choice(v),
+    }
+}
 fn yes(path: &str, name: &str, line: &str) -> Row {
     let v = vec![(true.into(), "Yes".into()), (false.into(), "No".into())];
     Row {
@@ -122,6 +131,12 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
                     "close, hide, full",
                     &[("left", "Left"), ("right", "Right")],
                 ),
+                pick(
+                    &at("glass"),
+                    "Glass",
+                    "what lies below shines through",
+                    &[("off", "Off"), ("panels", "Bar and menus"), ("all", "Everything")],
+                ),
                 yes(&at("shadow"), "Shadows", "under windows"),
                 yes(&at("lines"), "Screen lines", "dark lines, as on a tube"),
             ]);
@@ -146,6 +161,12 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
                     &[("bottom", "Bottom"), ("left", "Left"), ("right", "Right")],
                 ),
                 yes("dock.frame", "Frame", "a field behind the icons"),
+                pick_number(
+                    "dock.grow",
+                    "Grow",
+                    "icons under the pointer",
+                    &[(0, "Not at all"), (30, "A little"), (60, "Much"), (100, "Very much")],
+                ),
                 yes("dock.labels", "Names", "over the icon pointed at"),
             ];
             v.extend(
@@ -181,7 +202,7 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
                 &[("smooth", "Smooth"), ("steps", "Steps")],
             ),
             yes("windows.snap", "Snap", "to edges, corners, the top"),
-            yes("windows.zoom", "Zoom lines", "when a window comes or goes"),
+            yes("windows.zoom", "Animations", "windows, menus, dock, clicks"),
             pick(
                 "windows.focus",
                 "Focus",
@@ -257,6 +278,13 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
                         ("https://en.wikipedia.org/w/index.php?search=", "Wikipedia"),
                     ],
                 ),
+                pick(
+                    "web.look",
+                    "Colors",
+                    "of pages; photos keep theirs",
+                    &[("theme", "As the look"), ("own", "Their own")],
+                ),
+                yes("web.ads", "Ads", "No: pages come sooner"),
                 number("web.zoom", "Size", "of pages, in percent", &[50, 67, 80, 100, 125, 150, 200]),
                 typed("web.program", "Program", "nothing: what is found"),
             ]

@@ -23,6 +23,8 @@ pub struct Look {
     pub buttons: String,
     pub shadow: bool,
     pub lines: bool,
+    /// what the ground shines through: off, panels (bar, dock, menus), or all, the shells as well
+    pub glass: String,
 }
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct App {
@@ -39,6 +41,10 @@ pub struct Dock {
     pub place: String,
     pub labels: bool,
     pub frame: bool,
+    /// how much an icon grows under the pointer, in percent
+    pub grow: i64,
+    /// the apps' ids; those not named come after them
+    pub order: Vec<String>,
 }
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Bar {
@@ -81,6 +87,10 @@ pub struct Web {
     pub search: String,
     /// percent
     pub zoom: i64,
+    /// theme: pages in the desktop's colours; own: as they are
+    pub look: String,
+    /// what follows one about and what is for sale
+    pub ads: bool,
     /// nothing: the Chromium or Chrome that is found
     pub program: String,
 }
@@ -128,6 +138,7 @@ impl Default for Config {
                 buttons: "left".into(),
                 shadow: true,
                 lines: false,
+                glass: "panels".into(),
             },
             paper: Look {
                 color: "white".into(),
@@ -141,12 +152,15 @@ impl Default for Config {
                 buttons: "left".into(),
                 shadow: true,
                 lines: false,
+                glass: "panels".into(),
             },
             dock: Dock {
                 show: "always".into(),
                 place: "bottom".into(),
                 labels: true,
                 frame: true,
+                grow: 60,
+                order: vec![],
             },
             bar: Bar {
                 clock: "24".into(),
@@ -182,6 +196,8 @@ impl Default for Config {
                 start: "https://duckduckgo.com".into(),
                 search: "https://duckduckgo.com/?q=".into(),
                 zoom: 100,
+                look: "theme".into(),
+                ads: false,
                 program: "".into(),
             },
             themes: BTreeMap::new(),

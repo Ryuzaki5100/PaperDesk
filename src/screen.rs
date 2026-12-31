@@ -56,7 +56,7 @@ impl Geo {
 }
 
 const TW: i32 = 8;
-const TH: i32 = 4;
+pub const TH: i32 = 4;
 const KEEP: usize = 500; // pictures the terminal is asked to remember
 const UNDER: i32 = -1073741825; // under every character that has a ground of its own
 
@@ -75,11 +75,12 @@ pub struct Screen {
     beat: u64,
     shape: u8,
     ground: Option<Rgb>,
+    png: bool,
 }
 
 impl Screen {
     /// For a terminal of which nothing is known: the first picture is a whole one.
-    pub fn new(geo: Geo) -> Screen {
+    pub fn new(geo: Geo, png: bool) -> Screen {
         let n = ((geo.cols + TW - 1) / TW * ((geo.rows + TH - 1) / TH)) as usize;
         Screen {
             geo,
@@ -90,6 +91,7 @@ impl Screen {
             beat: 0,
             shape: 255,
             ground: None,
+            png,
         }
     }
 
@@ -117,7 +119,9 @@ impl Screen {
             out.extend(b"\x1b_Ga=d,d=A,q=2\x1b\\\x1b[0m\x1b[2J");
         }
         self.ground = Some(g);
-        if self.geo.pixels {
+        if self.geo.pixels && c.still && self.beat > 1 {
+            // the pictures are as they were
+        } else if self.geo.pixels {
             self.pictures(c, pal, lines, soft, &mut out);
         } else {
             self.blocks(c, pal, &mut buf);
@@ -158,10 +162,15 @@ impl Screen {
                 if photo {
                     self.of_photo(c, (x0, y0, w, h), &mut key);
                 }
-                let half = photo && only && soft && w % 2 == 0 && h % 2 == 0;
-                let mut all = DefaultHasher::new();
-                (x0 % p, y0 % p, w, h, lines, half, pal, key.0).hash(&mut all);
-                let key = all.finish();
+                let name = |half: bool| {
+                    let mut all = DefaultHasher::new();
+                    (x0 % p, y0 % p, w, h, lines, half, pal, key.0).hash(&mut all);
+                    all.finish()
+                };
+                // what the terminal has already comes sharp at no cost
+                let fine = name(false);
+                let half = photo && only && soft && w % 2 == 0 && h % 2 == 0 && !self.known.contains_key(&fine);
+                let key = if half { name(true) } else { fine };
                 let old = self.tiles[n];
                 let id = match self.known.get_mut(&key) {
                     Some(k) => {
@@ -190,11 +199,12 @@ impl Screen {
                 }
             }
         }
+        let png = self.png;
         // much to do is shared between the processor's cores
         let share = if jobs.len() > 8 { jobs.len().div_ceil(4) } else { jobs.len().max(1) };
         let make = |j: &[Job]| {
             let mut o = vec![];
-            j.iter().for_each(|j| send(&mut o, j, c, pal, lines, p));
+            j.iter().for_each(|j| send(&mut o, j, c, pal, lines, p, png));
             o
         };
         if jobs.len() > 8 {
@@ -334,36 +344,91 @@ impl Key {
     }
 }
 
-fn send(out: &mut Vec<u8>, job: &Job, c: &Canvas, pal: &Palette, lines: bool, p: i32) {
-    let (id, (x0, y0, mut w, mut h)) = (job.id, job.r);
-    let mut z = flate2::write::ZlibEncoder::new(Vec::with_capacity(4096), flate2::Compression::new(if job.photo { 1 } else { 2 }));
-    let mut row = Vec::with_capacity(w as usize * 3);
+/// One tile, packed. Where the terminal reads PNG: with a table of its colours as long as there are at most 256, which is
+/// the case for nearly everything but photos, and makes it several times shorter.
+fn send(out: &mut Vec<u8>, job: &Job, c: &Canvas, pal: &Palette, lines: bool, p: i32, png: bool) {
+    let (id, (x0, y0, w, h)) = (job.id, job.r);
     let by = 1 + job.half as i32;
+    let (tw, th) = ((w / by) as usize, (h / by) as usize);
+    let mut rgb: Vec<u8> = Vec::with_capacity(tw * th * 3);
     for y in (y0..y0 + h).step_by(by as usize) {
         let dark = lines && !job.photo && (y % (2 * p)) >= p;
-        row.clear();
+        if y > y0 && by == 1 && y % p != 0 && !job.photo && !lines {
+            let from = rgb.len() - tw * 3; // the same row of ours once more
+            rgb.extend_from_within(from..);
+            continue;
+        }
         for x in (x0..x0 + w).step_by(by as usize) {
             let mut v = c.color(x, y, p, pal);
             if job.half {
                 // the mean of four, in fewer steps, so that it is short
                 let q = [c.color(x + 1, y, p, pal), c.color(x, y + 1, p, pal), c.color(x + 1, y + 1, p, pal)];
-                v = std::array::from_fn(|i| ((v[i] as u16 + q[0][i] as u16 + q[1][i] as u16 + q[2][i] as u16 + 2) / 4) as u8 & 0xFC);
+                v = std::array::from_fn(|i| ((v[i] as u16 + q[0][i] as u16 + q[1][i] as u16 + q[2][i] as u16 + 2) / 4) as u8 & 0xF8);
             }
             if dark {
                 v = v.map(|v| (v as u16 * 7 / 10) as u8);
             }
-            row.extend_from_slice(&v);
+            rgb.extend_from_slice(&v);
         }
-        let _ = z.write_all(&row);
     }
-    (w, h) = (w / by, h / by);
-    let data = base64(&z.finish().unwrap_or_default());
+    let level = flate2::Compression::new(if job.photo { 1 } else { 2 });
+    let mut z = flate2::write::ZlibEncoder::new(Vec::with_capacity(4096), level);
+    let data = if png {
+        let table = table(&rgb);
+        let (kind, wide, raw) = match &table {
+            Some((_, at)) => (3u8, tw, at),
+            None => (2, tw * 3, &rgb),
+        };
+        let mut row = vec![0u8; wide + 1];
+        for j in 0..th {
+            let now = &raw[j * wide..(j + 1) * wide];
+            let up = (j > 0).then(|| &raw[(j - 1) * wide..j * wide]);
+            if up == Some(now) {
+                row.fill(0);
+                row[0] = 2; // as the one above
+            } else if kind == 3 {
+                row[0] = 0;
+                row[1..].copy_from_slice(now);
+            } else {
+                row[0] = 1; // what is different from the point at the left
+                for (i, v) in now.iter().enumerate() {
+                    row[i + 1] = v.wrapping_sub(if i < 3 { 0 } else { now[i - 3] });
+                }
+            }
+            let _ = z.write_all(&row);
+        }
+        let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut part = |name: &[u8; 4], d: &[u8]| {
+            let mut crc = flate2::Crc::new();
+            crc.update(name);
+            crc.update(d);
+            b.extend((d.len() as u32).to_be_bytes());
+            b.extend(name);
+            b.extend(d);
+            b.extend(crc.sum().to_be_bytes());
+        };
+        let mut head = [(tw as u32).to_be_bytes(), (th as u32).to_be_bytes()].concat();
+        head.extend([8, kind, 0, 0, 0]);
+        part(b"IHDR", &head);
+        if let Some((colors, _)) = &table {
+            part(b"PLTE", colors);
+        }
+        part(b"IDAT", &z.finish().unwrap_or_default());
+        part(b"IEND", &[]);
+        b
+    } else {
+        let _ = z.write_all(&rgb);
+        z.finish().unwrap_or_default()
+    };
+    let data = base64(&data);
     let mut parts = data.as_bytes().chunks(4096).peekable();
     let mut first = true;
     while let Some(d) = parts.next() {
         let more = parts.peek().is_some() as u8;
-        if first {
-            let _ = write!(out, "\x1b_Ga=t,q=2,f=24,o=z,s={w},v={h},i={id},m={more};");
+        if first && png {
+            let _ = write!(out, "\x1b_Ga=t,q=2,f=100,i={id},m={more};");
+        } else if first {
+            let _ = write!(out, "\x1b_Ga=t,q=2,f=24,o=z,s={tw},v={th},i={id},m={more};");
         } else {
             let _ = write!(out, "\x1b_Gq=2,m={more};");
         }
@@ -371,6 +436,33 @@ fn send(out: &mut Vec<u8>, job: &Job, c: &Canvas, pal: &Palette, lines: bool, p:
         out.extend_from_slice(d);
         out.extend(b"\x1b\\");
     }
+}
+
+/// The colours of a picture and which of them each point has; nothing if there are more than 256.
+fn table(rgb: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut seen = [(u32::MAX, 0u8); 1024];
+    let (mut colors, mut at) = (vec![], Vec::with_capacity(rgb.len() / 3));
+    let mut last = (u32::MAX, 0u8);
+    for v in rgb.chunks_exact(3) {
+        let c = (v[0] as u32) << 16 | (v[1] as u32) << 8 | v[2] as u32;
+        if c != last.0 {
+            let mut k = (c.wrapping_mul(0x9E37_79B1) >> 22) as usize;
+            while seen[k].0 != c {
+                if seen[k].0 == u32::MAX {
+                    if colors.len() == 768 {
+                        return None;
+                    }
+                    seen[k] = (c, (colors.len() / 3) as u8);
+                    colors.extend_from_slice(v);
+                    break;
+                }
+                k = (k + 1) % 1024;
+            }
+            last = seen[k];
+        }
+        at.push(last.1);
+    }
+    Some((colors, at))
 }
 
 #[derive(Default)]
