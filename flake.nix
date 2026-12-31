@@ -1,6 +1,12 @@
 {
   description = "A small desktop that lives in a terminal";
 
+  # finished programs, from .github/workflows/build.yml
+  nixConfig = {
+    extra-substituters = [ "https://ryuzaki5100.github.io/PaperDesk" ];
+    extra-trusted-public-keys = [ "paperdesk-1:bXZqAhwYLoBNwX8YVoUgozvGBmewopa362NtiVvesJI=" ];
+  };
+
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs = { self, nixpkgs }:

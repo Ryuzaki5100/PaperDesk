@@ -57,8 +57,26 @@ Alt+K shows all of them. Each can be changed there, and so can Alt itself.
 What you change inside the desktop is kept in `~/.config/paperdesk/settings.toml` on that machine and goes before what
 Nix says. `desk export` writes it as Nix, to copy into your own configuration.
 
-GitHub builds every change on master for aarch64-linux, x86_64-linux and aarch64-darwin and puts it into the binary
-cache, so no machine has to compile it.
+### Download instead of compile
+
+GitHub builds every change on master for aarch64-linux (Raspberry Pi), x86_64-linux and aarch64-darwin and keeps the
+newest build in a binary cache. Tell Nix about it once, in `/etc/nix/nix.conf`:
+
+```
+extra-substituters = https://ryuzaki5100.github.io/PaperDesk
+extra-trusted-public-keys = paperdesk-1:bXZqAhwYLoBNwX8YVoUgozvGBmewopa362NtiVvesJI=
+```
+
+or on NixOS and nix-darwin:
+
+```nix
+nix.settings = {
+  extra-substituters = [ "https://ryuzaki5100.github.io/PaperDesk" ];
+  extra-trusted-public-keys = [ "paperdesk-1:bXZqAhwYLoBNwX8YVoUgozvGBmewopa362NtiVvesJI=" ];
+};
+```
+
+Do not set `inputs.paperdesk.inputs.nixpkgs.follows`: with another nixpkgs it is another program, and Nix compiles it.
 
 ## Your own theme and wallpaper
 

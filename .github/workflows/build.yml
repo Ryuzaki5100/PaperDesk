@@ -1,5 +1,5 @@
-# Builds and tests every change; what lands on master also goes into the binary cache, so that no machine has to build.
-# Needs: the repository variable CACHIX_CACHE (the cache's name) and the secret CACHIX_AUTH_TOKEN.
+# Builds and tests every change. What lands on master also goes to GitHub Pages, as a binary cache for Nix, so that no
+# machine has to build. Needs the secret CACHE_KEY; its public half is in flake.nix and README.md.
 name: build
 on:
   push:
@@ -24,13 +24,43 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
-      - uses: cachix/cachix-action@v18
-        if: vars.CACHIX_CACHE != ''
-        with:
-          name: ${{ vars.CACHIX_CACHE }}
-          # without the key it only reads
-          authToken: ${{ github.event_name == 'push' && secrets.CACHIX_AUTH_TOKEN || '' }}
-          skipPush: ${{ github.event_name != 'push' }}
       - run: nix build --print-build-logs
       - name: Use it by hand and by keys
         run: nix develop .#test --command python3 test/hand.py result/bin/desk
+      - name: Sign it for the cache
+        if: github.event_name == 'push'
+        env:
+          CACHE_KEY: ${{ secrets.CACHE_KEY }}
+        run: |
+          (umask 077; printf %s "$CACHE_KEY" > "$RUNNER_TEMP/key")
+          nix/cache.sh result cache "$RUNNER_TEMP/key"
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push'
+        with:
+          name: cache-${{ matrix.os }}
+          path: cache
+          retention-days: 1
+  # only when all three are built and tested; replaces what was there
+  cache:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cache-*
+          path: cache
+          merge-multiple: true
+      - run: echo '<!doctype html><title>PaperDesk</title><p>The binary cache of <a href="https://github.com/Ryuzaki5100/PaperDesk">PaperDesk</a>.' > cache/index.html
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: cache
+      - id: pages
+        uses: actions/deploy-pages@v5
