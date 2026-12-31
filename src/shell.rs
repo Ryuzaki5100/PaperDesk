@@ -9,7 +9,7 @@ use crate::{
 use alacritty_terminal::{
     event::{Event, EventListener, WindowSize},
     grid::{Dimensions, Scroll},
-    index::{Column, Point, Side},
+    index::{Column, Line, Point, Side},
     selection::{Selection, SelectionType},
     term::{cell::Flags, viewport_to_point, Config, Term, TermMode},
     vte::ansi::{Color, CursorShape, CursorStyle, NamedColor, Processor, Rgb as Vte},
@@ -167,7 +167,13 @@ impl Shell {
         let (cols, rows) = (cols.max(2), rows.max(1));
         if (cols, rows) != (self.cols, self.rows) {
             (self.cols, self.rows) = (cols, rows);
+            let before = self.wrapped();
             self.term.resize(Size(cols, rows));
+            // A shell goes up as many rows as its prompt had before and clears from there. If the
+            // prompt has fewer rows now, that would take what is above it, so the cursor goes down first.
+            for _ in self.wrapped()..before {
+                self.parser.advance(&mut self.term, b"\n");
+            }
             let _ = self.master.resize(PtySize {
                 rows: rows as u16,
                 cols: cols as u16,
@@ -175,6 +181,21 @@ impl Shell {
                 pixel_height: 0,
             });
         }
+    }
+    /// How many rows above the cursor belong to the same line.
+    fn wrapped(&self) -> usize {
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return 0;
+        }
+        let grid = self.term.grid();
+        let (last, top) = (grid.last_column(), grid.topmost_line());
+        let mut l = grid.cursor.point.line;
+        let mut n = 0;
+        while l > top && grid[Line(l.0 - 1)][last].flags.contains(Flags::WRAPLINE) {
+            l -= 1;
+            n += 1;
+        }
+        n
     }
     pub fn send(&self, b: Vec<u8>) {
         let _ = self.write.send(b);

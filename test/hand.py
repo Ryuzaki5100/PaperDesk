@@ -42,6 +42,11 @@ check("two clicks on the bar: large, with bar and dock", at("42x")[1] < 7 and ha
 t.click(*at("Shell")); t.click(*at("Shell")); t.wait(.4)
 check("and back", at("Shell") == (x + 20, y + 5))
 
+key("PS1='" + "p" * 80 + "$ '\r", .3); key("echo $((50+3))y\r"); has("53y")
+t.click(*at("Shell")); t.click(*at("Shell")); t.wait(.6)
+check("a prompt of two rows takes nothing with it", has("53y") and has("42x"))
+t.click(*at("Shell")); t.click(*at("Shell")); t.wait(.4); key("PS1='$ '\r", .3)
+
 key("\x1b\r", .5); key("echo second\r", .4)
 key("\x1bx", .4)
 check("tiles: both can be seen whole", has("42x") and has("second"))
