@@ -1,0 +1,83 @@
+"""Uses the desktop as a person would, by hand and by keys, and checks what is there afterwards. argv: the program."""
+import os, re, subprocess, sys, time
+from eye import Eye
+
+DESK = sys.argv[1] if len(sys.argv) > 1 else "target/debug/desk"
+HOME = f"/tmp/eye-{os.getpid()}"
+ENV = {**os.environ, "PAPERDESK_SOCKET": HOME + "/s", "PAPERDESK_CONFIG": HOME + "/config"}
+SET = HOME + "/config/settings.toml"
+bad = 0
+
+
+def check(what, ok):
+    global bad
+    bad += not ok
+    print("ok  " if ok else "BAD ", what)
+
+def saved(): return open(SET).read() if os.path.exists(SET) else ""
+def desk(*a): return subprocess.run([DESK, *a], env=ENV, capture_output=True, text=True)
+
+# with characters instead of pixels everything can be read from the screen
+t = Eye(120, 40, home=HOME, pixels=False, cell=(8, 16), desk=DESK, env={"SHELL": "/bin/sh"})
+def has(w, wait=3): return t.wait(wait, lambda t: w in t.text())
+def gone(w, wait=3): return t.wait(wait, lambda t: w not in t.text())
+def at(w, n=0):
+    for y, l in enumerate(t.text().split("\n")):
+        if w in l:
+            if n == 0: return l.index(w) + .5, y + .5
+            n -= 1
+    raise SystemExit(f"not on the screen: {w}\n{t.text()}")
+def key(k, wait=.15): t.send(k); t.wait(wait)
+
+check("a shell is open at the start", has("Shell"))
+key("echo $((40+2))x\r"); check("the shell answers", has("42x"))
+check("the config is written nowhere without a change", not saved())
+
+x, y = at("Shell"); t.move(x, y); t.down(x, y)
+for i in range(1, 21): t.move(x + i, y + i / 4, True)
+t.wait(.2); t.up(x + 20, y + 5); t.wait(.3)
+check("a window follows the hand", at("Shell") == (x + 20, y + 5))
+t.click(*at("Shell")); t.click(*at("Shell")); t.wait(.4)
+check("two clicks on the bar: large, with bar and dock", at("42x")[1] < 7 and has("Desk"))
+t.click(*at("Shell")); t.click(*at("Shell")); t.wait(.4)
+check("and back", at("Shell") == (x + 20, y + 5))
+
+key("\x1b\r", .5); key("echo second\r", .4)
+key("\x1bx", .4)
+check("tiles: both can be seen whole", has("42x") and has("second"))
+check("tiles are saved", 'layout = "tiles"' in saved())
+key("\x1bx", .3); check("a setting as before is not saved", "layout" not in saved())
+key("\x1bz", .4); check("focus: only the window", "Desk" not in t.text() and has("second"))
+key("\x1bz", .4); check("and everything again", has("Desk"))
+
+key("\x1bi", .3); check("control center by key", has("Screen lines"))
+key("\x1b[B\r", .4); check("changes the wallpaper", "wallpaper" in saved())
+key("\x1b", .3); check("Esc closes it", gone("Screen lines"))
+t.click(*at("Look")); t.wait(.3); check("a menu by click", has("Periwinkle"))
+t.click(*at("Paper")); t.wait(.4); check("the other look", 'style = "paper"' in saved())
+
+key("\0", .2); key("settings\r", .5); check("search opens the settings", has("Wallpaper"))
+key("\t", .3); check("next page", has("At the edge", .2) or has("Always"))
+key("\x1b[C", .3); check("arrows change a value", 'show = "edge"' in saved())
+key("\x1bw", .3); check("closed by key", gone("Tab page"))
+key("\x1bk", .4); t.wait(.2); key("\x1b[B\r", .2); check("waits for new keys", has("press keys"))
+key("\x1be", .3); check("the search has new keys", 'search = "alt+e"' in saved())
+key("\x1bw", .2); key("\x1be", .3); key("date", .3); check("and they work", has("Run date")); key("\x1b", .3)
+
+key("\x1b3", .3); check("an empty space", gone("second"))
+key("\x1b1", .3); check("and back in the first", has("second"))
+for b in (b"\x1b[<0;", b"\x1b[200~"): t.send(b); t.wait(.1)  # broken pieces
+t.send(b"\x1b[201~\x03"); t.wait(.3); key("echo alive\r", .4); check("broken input does no harm", has("alive"))
+t.size(70, 24); t.wait(.8); check("smaller screen", has("Desk")); t.size(20, 8); t.wait(.5); t.size(120, 40); t.wait(.6)
+
+f = open(HOME + "/config/nix.toml", "w"); f.write('[bar]\ndate = false\n'); f.close()
+time.sleep(2.2); t.wait(.8); check("a change by Nix is taken while it runs", not re.search(r"\d [A-Z][a-z][a-z] ", t.text().split("\n")[0]))
+
+key("\x1bq", .6); check("leaving gives the terminal back", t.over)
+check("and it runs on", desk("status").stdout == "running\n")
+u = Eye(120, 40, home=HOME, desk=DESK, env={"SHELL": "/bin/sh"}); check("coming back: everything is there", u.wait(3, lambda t: "alive" in t.text()))
+p = re.search(r"/\S+", desk("export").stdout); check("written as Nix", p and "paper" in open(p[0]).read())
+v = Eye(100, 30, home=HOME, desk=DESK); v.wait(1.5); check("a second terminal takes over", u.over or u.wait(1) or u.over)
+desk("stop"); v.wait(1); check("stopped", v.over and desk("status").stdout == "not running\n")
+log = open(HOME + "/s.log").read(); check("no complaints", not log); print(log[-2000:], end="")
+print("all fine" if not bad else f"{bad} bad"); sys.exit(bool(bad))

@@ -1,0 +1,86 @@
+# PaperDesk
+
+A small desktop that lives in a terminal. It runs on a Raspberry Pi (or any machine), you open it through SSH, and it
+keeps running when you leave.
+
+![night](pictures/night.png)
+![paper](pictures/paper.png)
+
+- Real shells in windows you can move, size, tile, hide and spread over four spaces
+- Two looks, **night** and **paper**, each with its own color, wallpaper, corners, letters, buttons and shadows
+- Menu bar, dock, search, control center, focus mode, files with a trash, web pages
+- Everything can be done with keys, and everything can be done with the mouse or a finger
+
+Terminals that know the Kitty graphics protocol (Ghostty, rootshell, Kitty, WezTerm) show the pixel pictures. All others
+get a simpler view made of blocks.
+
+## Start
+
+```
+ssh -t my-pi desk
+```
+
+`desk stop` closes it with everything in it, `desk --help` shows the rest.
+
+## Keys
+
+| | |
+|---|---|
+| Ctrl+Space | search: apps, windows, settings, commands |
+| F10 | menus |
+| Alt+Enter, Alt+W | new shell, close |
+| Alt+Tab | next window |
+| Alt+Shift+arrows | full, left half, right half, side by side |
+| Alt+X, Alt+Z | tiles, focus: only this window |
+| Alt+I, Alt+, | control center, settings |
+| Alt+1 to 4 | spaces |
+| Alt+Q | leave; it keeps running |
+
+Alt+K shows all of them. Each can be changed there, and so can Alt itself.
+
+## Install with Nix
+
+```nix
+{
+  inputs.paperdesk.url = "github:Ryuzaki5100/PaperDesk";
+
+  # in home-manager:
+  imports = [ inputs.paperdesk.homeManagerModules.default ];
+  programs.paperdesk = {
+    enable = true;
+    browser = pkgs.chromium;
+    settings.style = "night";
+  };
+}
+```
+
+What you change inside the desktop is kept in `~/.config/paperdesk/settings.toml` on that machine and goes before what
+Nix says. `desk export` writes it as Nix, to copy into your own configuration.
+
+GitHub builds every change on master for aarch64-linux, x86_64-linux and aarch64-darwin and puts it into the binary
+cache, so no machine has to compile it.
+
+## Your own theme and wallpaper
+
+```toml
+[themes.sea]
+name = "Deep sea"
+core = "#d8fff4" # the brightest dots
+glow = "#1fb6a0" # the light round them
+
+[night]
+color = "sea"
+wallpaper = "picture"
+picture = "~/pictures/sea.jpg"
+```
+
+One color is enough too: Settings, Look, Color, "My own".
+
+## Work on it
+
+```
+nix develop -c cargo test
+nix develop .#test -c python3 test/hand.py target/debug/desk
+```
+
+`test/hand.py` uses the desktop as a person would; `test/eye.py` is the terminal it does that in, and can take pictures.

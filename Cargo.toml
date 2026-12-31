@@ -1,0 +1,26 @@
+[package]
+name = "paperdesk"
+version = "0.1.0"
+edition = "2021"
+description = "A small desktop that lives in a terminal"
+
+[[bin]]
+name = "desk"
+path = "src/main.rs"
+
+[dependencies]
+alacritty_terminal = "0.26.0"
+base64 = "0.23.1"
+flate2 = "1.2.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+libc = "0.2.192"
+portable-pty = "0.9.0"
+ratatui-core = "0.1.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.158"
+toml = "1.2.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
