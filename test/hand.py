@@ -73,7 +73,9 @@ key("\x1b3", .3); check("an empty space", gone("second"))
 key("\x1b1", .3); check("and back in the first", has("second"))
 for b in (b"\x1b[<0;", b"\x1b[200~"): t.send(b); t.wait(.1)  # broken pieces
 t.send(b"\x1b[201~\x03"); t.wait(.3); key("echo alive\r", .4); check("broken input does no harm", has("alive"))
-t.size(70, 24); t.wait(.8); check("smaller screen", has("Desk")); t.size(20, 8); t.wait(.5); t.size(120, 40); t.wait(.6)
+was = [l for l in t.text().split("\n")[1:] if " x  -  +" in l]
+t.size(70, 24); t.wait(.8); check("smaller screen", has("Desk")); t.size(20, 8); t.wait(.5); t.size(120, 40); t.wait(.8)
+check("a small screen for a moment changes no window", was == [l for l in t.text().split("\n")[1:] if " x  -  +" in l] and has("alive"))
 
 f = open(HOME + "/config/nix.toml", "w"); f.write('[bar]\ndate = false\n'); f.close()
 time.sleep(2.2); t.wait(.8); check("a change by Nix is taken while it runs", not re.search(r"\d [A-Z][a-z][a-z] ", t.text().split("\n")[0]))

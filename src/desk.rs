@@ -29,6 +29,7 @@ pub enum Inside {
     Web(Box<Page>),
     Files(Box<Files>),
 }
+type Place = (i32, i32, i32, i32);
 pub struct Win {
     pub id: u64,
     pub name: String,
@@ -43,6 +44,8 @@ pub struct Win {
     pub space: usize,
     pub hidden: bool,
     pub before: Option<(i32, i32, i32, i32)>, // its place before it was made large
+    /// Where it was before the screen got too small for it, and where it had to go.
+    pub squeezed: Option<(Place, Place)>,
 }
 impl Win {
     pub fn place(&self) -> (i32, i32, i32, i32) {
@@ -238,9 +241,16 @@ impl Desk {
                 self.put(i, full);
             } else {
                 // nothing is left under the dock or outside
-                let ((ax, ay, aw, ah), (x, y, w, h)) = (self.area(), self.wins[i].place());
+                let now = self.wins[i].place();
+                let was = match self.wins[i].squeezed {
+                    Some((was, got)) if got == now => was, // nobody has moved it since
+                    _ => now,
+                };
+                let ((ax, ay, aw, ah), (x, y, w, h)) = (self.area(), was);
                 let (w, h) = (w.min(aw), h.min(ah));
                 self.put(i, (x.min(ax + aw - w).max(ax), y.min(ay + ah - h).max(ay), w, h));
+                let got = self.wins[i].place();
+                self.wins[i].squeezed = (got != was).then_some((was, got));
             }
         }
         if first {
@@ -693,6 +703,7 @@ impl Desk {
                     space: self.space,
                     hidden: false,
                     before: None,
+                    squeezed: None,
                 });
                 let i = self.wins.len() - 1;
                 self.put(i, (x, y, w, h));
