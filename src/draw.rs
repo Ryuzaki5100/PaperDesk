@@ -180,6 +180,23 @@ impl Pen<'_> {
             self.c.rect(px as i32, py as i32, n, n, if i % 3 == 0 { TEXT } else { TOP });
         }
     }
+    /// Drawn twice as fine as all else, for what is small and moves: `f` gives the colour at each half pixel, counted from the
+    /// corner of `r`, or nothing where what is there stays. Says no where that cannot be.
+    pub fn half(&mut self, (x, y, w, h): R, f: impl Fn(i32, i32) -> Option<u8>) -> bool {
+        if !self.g.pixels || self.g.p < 2 || self.c.still || self.c.plain() || w < 1 || h < 1 || x < 0 || y < 0 || x + w > self.c.w || y + h > self.c.h {
+            return false;
+        }
+        let below = self.seen((x, y, w, h));
+        let mut rgb = Vec::with_capacity((w * h * 12) as usize);
+        for j in 0..h * 2 {
+            for i in 0..w * 2 {
+                rgb.extend(f(i, j).map_or(below[(j / 2 * w + i / 2) as usize], |l| self.d.pal[l as usize]));
+            }
+        }
+        let show = (w * self.g.p, h * self.g.p);
+        self.c.photo((x, y, w, h), &Photo { w: w * 2, h: h * 2, rgb: std::sync::Arc::new(rgb), show, ..Default::default() }, show);
+        true
+    }
     /// A picture in full colour, of which only `clip` is seen.
     pub fn photo_in(&mut self, r: R, clip: R, f: &crate::canvas::Photo, show: (i32, i32)) {
         self.c.photo_in(r, clip, f, show);
@@ -1155,7 +1172,15 @@ fn playing(p: &mut Pen, (x, y, w, h): R, slim: bool) {
         p.c.field(px, sy, knob + 3 - px, ph, ink, ink, true);
         // with music the pill is full of small waves
         if n == 0 && plays && d.lively() {
-            for i in 0..(knob - r.0 - 4) / 3 {
+            let ink = if p.paper { soft } else { QUIET };
+            let room = (r.0, sy + 2, knob - r.0 - 5, ph - 4);
+            let drawn = p.half(room, |i, j| {
+                // each wave is round at its ends, and the height runs through all of them
+                let n = (i / 4) as f32;
+                let k = ((t * 7. + n * 0.62).sin() * (t * 2.3 + n * 0.26).sin() * 7.).abs() as i32 + 1;
+                (i % 4 < 2 && (j - room.3).abs() <= k).then_some(ink)
+            });
+            for i in 0..if drawn { 0 } else { (knob - r.0 - 4) / 3 } {
                 let k = ((t * 7. + i as f32 * 0.9).sin() * (t * 2.3 + i as f32 * 0.37).sin() * 3.).abs() as i32 + 1;
                 p.c.rect(r.0 + i * 3, sy + ph / 2 - k / 2, 1, k, if p.paper { soft } else { QUIET });
             }

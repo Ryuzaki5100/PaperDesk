@@ -239,29 +239,37 @@ pub fn record(p: &mut Pen, (x, y, s): (i32, i32, i32), cover: Option<(&Pics, &st
     };
     let cy = y as f32 + s as f32 / 2.;
     let (dark, light) = if paper { (TOP, GROUND) } else { (GROUND, TOP) };
-    for j in y..y + s {
-        for i in (cx - r) as i32..=(cx + r) as i32 {
-            let (u, v) = (i as f32 + 0.5 - cx, j as f32 + 0.5 - cy);
+    // `n`: grooves and light are as wide as so many of our pixels make them
+    let look = |u: f32, v: f32, n: f32| {
             let d = u.hypot(v) / r;
             if d > 1. {
-                continue;
+                return None;
             }
             let a = v.atan2(u) - turn;
             let shine = (a * 2.).cos() > 0.86;
-            let l = if d > 0.96 {
+            Some(if d > 0.96 {
                 quiet
             } else if d < 0.06 {
                 light
             } else if d < 0.36 {
                 if (a * 2.).cos() > 0.1 { SEL } else { soft }
-            } else if shine && ((d * r) as i32) % 3 == 0 {
+            } else if shine && ((d * r * n) as i32) % 3 == 0 {
                 light
-            } else if ((d * r) as i32) % 4 == 0 {
+            } else if ((d * r * n) as i32) % 4 == 0 {
                 QUIET
             } else {
                 dark
-            };
-            p.c.dot(i, j, l);
+            })
+    };
+    let all = ((cx - r) as i32, y, (r * 2.) as i32 + 1, s);
+    let fine = p.half(all, |i, j| look(all.0 as f32 + i as f32 / 2. + 0.25 - cx, y as f32 + j as f32 / 2. + 0.25 - cy, 1.5));
+    if !fine {
+        for j in y..y + s {
+            for i in all.0..all.0 + all.2 {
+                if let Some(l) = look(i as f32 + 0.5 - cx, j as f32 + 0.5 - cy, 1.) {
+                    p.c.dot(i, j, l);
+                }
+            }
         }
     }
     if let Some(Pic::Here(f, _)) = has {
@@ -271,6 +279,18 @@ pub fn record(p: &mut Pen, (x, y, s): (i32, i32, i32), cover: Option<(&Pics, &st
 }
 /// The bars dance as the sound does.
 pub fn dance(p: &mut Pen, (x, y, w, h): R, on: bool) {
+    // twice as fine as the rest: more bars, that grow in small steps, each with a light cap
+    let (n, ink) = ((w / 5).max(1) as usize, p.ink());
+    if h > 3 {
+        let v = if on { sound::bars(n) } else { vec![0.; n] };
+        let high: Vec<i32> = v.iter().map(|v| ((h as f32 * 2. * v) as i32 / 3 * 3).max(2)).collect();
+        if p.half((x, y, n as i32 * 5, h), |i, j| {
+            let (k, up) = (high[(i / 10) as usize], h * 2 - 1 - j);
+            (i % 10 < 8 && up < k && (up % 3 < 2 || k < 3)).then_some(if up + 5 > k && k > 3 { TOP } else { ink })
+        }) {
+            return;
+        }
+    }
     let n = (w / 7).max(1) as usize;
     let v = if on { sound::bars(n) } else { vec![0.; n] };
     for (i, v) in v.iter().enumerate() {
