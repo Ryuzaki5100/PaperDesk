@@ -1,4 +1,4 @@
-{ lib, rustPlatform, makeWrapper, curl, w3m }:
+{ lib, rustPlatform, makeWrapper, curl, w3m, ffmpeg-headless }:
 
 rustPlatform.buildRustPackage {
   pname = "paperdesk";
@@ -12,9 +12,9 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../Cargo.lock;
 
   nativeBuildInputs = [ makeWrapper ];
-  # the web as text, for terminals without pictures; the machine's own comes first
+  # the web as text, for terminals without pictures, and ffmpeg for films; the machine's own come first
   postInstall = ''
-    wrapProgram $out/bin/desk --suffix PATH : ${lib.makeBinPath [ curl w3m ]}
+    wrapProgram $out/bin/desk --suffix PATH : ${lib.makeBinPath [ curl w3m ffmpeg-headless ]}
   '';
 
   meta = {

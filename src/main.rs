@@ -3,9 +3,11 @@
 //! Two parts in one program. The desktop itself (`desk serve`) runs on by itself and holds the windows; `desk` in a
 //! terminal connects to it, passes keys and pictures through, and can go away at any time without anything being lost.
 
+mod apps;
 mod canvas;
 mod client;
 mod config;
+mod days;
 mod desk;
 mod draw;
 mod files;
@@ -17,8 +19,11 @@ mod screen;
 mod server;
 mod settings;
 mod shell;
+mod sky;
 mod theme;
+mod viewer;
 mod web;
+mod widgets;
 
 use std::path::PathBuf;
 

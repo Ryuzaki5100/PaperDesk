@@ -10,6 +10,9 @@ keeps running when you leave.
 - Two looks, **night** and **paper**, each with its own color, wallpaper, corners, letters, buttons and shadows
 - Menu bar, dock, search, control center, focus mode, web pages in the desktop's own colors
 - A file window with places at the side, back and forward, icons or a list, the path below, and a trash
+- Files can be copied, cut, pasted, renamed and carried to another folder, by key, by right click or by hand
+- Calendar, notes, reminders that ring, weather, a picture viewer and a film player
+- Widgets on the desktop: weather, calendar, reminders and the machine; a click opens the app
 - Windows fly out of the dock and back into it, icons grow under the pointer, bars and menus are of frosted glass.
   Settings, Look, Glass and Settings, Windows, Animations turn that off
 - Right click or long press on an icon of the dock: its windows, its place, its settings
@@ -81,6 +84,39 @@ nix.settings = {
 ```
 
 Do not set `inputs.paperdesk.inputs.nixpkgs.follows`: with another nixpkgs it is another program, and Nix compiles it.
+
+## Files
+
+Right click on a file, or on the empty place beside them, shows what can be done; with keys, Space does.
+Ctrl+click chooses several. Things can be carried onto a folder, a place at the side, another window or the
+trash; with Ctrl held they are copied. Nothing is ever written over: a second "a.txt" becomes "a 2.txt".
+
+| | |
+|---|---|
+| Ctrl+C, Ctrl+X, Ctrl+V | copy, cut, paste |
+| Ctrl+D, Ctrl+A, Ctrl+N | copy beside it, choose all, new folder |
+| F2, Delete | rename, to the trash |
+| letters | go to the name that begins so |
+
+Pictures and films open in their own windows. Films need ffmpeg, which the Nix package brings along. They have
+no sound: a terminal cannot carry any.
+
+## Calendar, notes, reminders, weather
+
+Type `14:30 Lunch` in the calendar, `Call Mia tomorrow 9:00` in the reminders. All of it is kept in
+`~/.local/share/paperdesk`: notes as plain text files, the rest in `diary.json`.
+
+The weather asks for a town once. Only the name of that town is sent, to [Open-Meteo](https://open-meteo.com),
+whose data is free to use under CC BY 4.0. As long as no town is set, nothing is asked. Widgets are switched in
+Settings, Bar, or in the config:
+
+```toml
+[widgets]
+show = true
+machine = true
+place = "Lisbon"
+unit = "c"
+```
 
 ## Web pages
 

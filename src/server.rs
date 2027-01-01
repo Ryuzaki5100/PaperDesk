@@ -20,6 +20,11 @@ pub enum Msg {
     Shell(u64, Option<Vec<u8>>),
     Web(crate::web::Ev),
     Quit(UnixStream),
+    Sky(Result<crate::sky::Report, String>),
+    /// something was done beside: what to say, where it happened, and what is there now
+    Done(Result<(String, String), String>, std::path::PathBuf),
+    /// a picture is there
+    Wake,
 }
 
 struct Guest {
@@ -77,6 +82,7 @@ pub fn run() -> io::Result<()> {
     let mut guest: Option<Guest> = None;
     let mut ids = 0;
     let mut next_tick = Instant::now();
+    let mut drawn = Instant::now();
     loop {
         // wait for something to happen
         let now = Instant::now();
@@ -175,6 +181,9 @@ pub fn run() -> io::Result<()> {
                 }
                 Msg::Shell(id, b) => desk.heard(id, b),
                 Msg::Web(e) => desk.heard_web(e),
+                Msg::Sky(r) => desk.heard_sky(r),
+                Msg::Done(r, at) => desk.done(r, at),
+                Msg::Wake => desk.woken(),
                 Msg::Quit(mut s) => {
                     desk.quit = true;
                     let _ = put(&mut s, b'!', &[]);
@@ -217,7 +226,10 @@ pub fn run() -> io::Result<()> {
         if let Some(g) = &mut guest {
             // a terminal that never says that a picture is there gets one every now and then all the same
             g.out.retain(|t| t.elapsed() < Duration::from_millis(400));
-            if (desk.dirty || desk.written || desk.moving()) && g.out.len() < ahead(g.trip) {
+            // what only moves by itself needs no more than the eye sees
+            let early = !desk.dirty && !desk.written && drawn.elapsed() < Duration::from_millis(9);
+            if !early && (desk.dirty || desk.written || desk.moving()) && g.out.len() < ahead(g.trip) {
+                drawn = Instant::now();
                 let extra = std::mem::take(&mut desk.say);
                 let frame = desk.frame(&mut g.screen);
                 g.out.push(Instant::now());

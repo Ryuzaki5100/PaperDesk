@@ -101,6 +101,19 @@ pub struct Folders {
     /// icons or list
     pub view: String,
 }
+/// What lies on the desktop itself.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Widgets {
+    pub show: bool,
+    pub weather: bool,
+    pub calendar: bool,
+    pub reminders: bool,
+    pub machine: bool,
+    /// the weather of this town; nothing: nobody is asked
+    pub place: String,
+    /// c or f
+    pub unit: String,
+}
 /// A colour of one's own with a name: `core` is a lit dot, `glow` the light round it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Theme {
@@ -120,6 +133,7 @@ pub struct Config {
     pub keys: Keys,
     pub web: Web,
     pub folders: Folders,
+    pub widgets: Widgets,
     pub apps: BTreeMap<String, App>,
     pub themes: BTreeMap<String, Theme>,
 }
@@ -210,16 +224,26 @@ impl Default for Config {
                 extensions: "".into(),
             },
             folders: Folders { view: "icons".into() },
+            widgets: Widgets {
+                show: true,
+                weather: true,
+                calendar: true,
+                reminders: true,
+                machine: false,
+                place: "".into(),
+                unit: "c".into(),
+            },
             themes: BTreeMap::new(),
             // sorted by their id, which is the order in the dock
             apps: [
                 ("a-files", app("Files", "files", "@files")),
                 ("b-shell", app("Shell", "shell", "")),
                 ("c-editor", app("Editor", "editor", "${EDITOR:-vi}")),
-                (
-                    "d-web",
-                    app("Web", "web", "@web"),
-                ),
+                ("d-web", app("Web", "web", "@web")),
+                ("d2-notes", app("Notes", "notes", "@notes")),
+                ("d3-calendar", app("Calendar", "calendar", "@calendar")),
+                ("d4-reminders", app("Reminders", "reminders", "@reminders")),
+                ("d5-weather", App { dock: false, ..app("Weather", "partly", "@weather") }),
                 ("e-machine", app("Machine", "machine", "@machine")),
                 ("f-settings", app("Settings", "settings", "@settings")),
                 ("g-trash", app("Trash", "trash", "@trash")),

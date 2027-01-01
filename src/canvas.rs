@@ -113,7 +113,7 @@ impl Canvas {
             return;
         }
         self.a.copy_from_slice(&o.a);
-        self.photos.clear();
+        self.photos.clone_from(&o.photos);
         if let Some(c) = &mut self.chars {
             c.v.fill(None);
         }
@@ -371,6 +371,21 @@ impl Icon {
             }
         }
     }
+    fn sun(&mut self, x0: f32, y0: f32, r: f32, step: Option<i32>) {
+        let turn = step.unwrap_or(0) as f32 * 0.1;
+        self.each(|x, y| {
+            let (x, y) = (x - x0, y - y0);
+            let (d, a) = (x.hypot(y), y.atan2(x) + turn);
+            (d <= r || (d > r + 1.8 && d <= r + 5.5 && (a * 8.).cos() > 0.45)).then_some(if d <= r { 3 } else { 2 })
+        });
+    }
+    fn cloud(&mut self, dx: i32, dy: i32, l: i8) {
+        self.each(|x, y| {
+            let (x, y) = (x - dx as f32, y - dy as f32);
+            let on = (x + 6.).hypot(y - 2.) <= 5.5 || (x - 1.).hypot(y + 1.) <= 7.5 || (x - 8.).hypot(y - 3.) <= 4.8 || (x.abs() <= 9. && (2. ..7.6).contains(&y));
+            (on && y < 7.6).then_some(l)
+        });
+    }
     fn each(&mut self, f: impl Fn(f32, f32) -> Option<i8>) {
         let m = (self.n as f32 - 1.) / 2.;
         for j in 0..self.n {
@@ -384,19 +399,28 @@ impl Icon {
 }
 
 #[cfg(test)]
-pub const ICONS: [&str; 12] = [
-    "files", "shell", "editor", "machine", "settings", "notes", "web", "keys", "chat", "music", "trash", "picture",
+pub const ICONS: [&str; 24] = [
+    "files", "shell", "editor", "machine", "settings", "notes", "web", "keys", "chat", "music", "trash", "picture", "calendar",
+    "reminders", "film", "partly", "sun", "moon", "cloud", "fog", "rain", "snow", "storm", "ghost",
 ];
 
 pub fn icon(name: &str) -> Icon {
+    film(name, None)
+}
+/// The same as a small film of its own: what the thing does, in steps, over and over. At rest it is the icon.
+pub fn film(name: &str, step: Option<i32>) -> Icon {
     let mut g = Icon::new(32);
+    let of = |v: &[i32]| step.map_or(v[0], |n| v[n.max(0) as usize % v.len()]);
+    let n = step.unwrap_or(0);
     match name {
         "files" => {
             g.r(3, 6, 12, 4, 2);
             g.r(3, 9, 26, 18, 2);
-            g.r(7, 4, 18, 10, 3);
-            g.r(10, 7, 9, 2, 0);
-            g.r(10, 10, 12, 2, 0);
+            // a sheet looks out
+            let up = of(&[0, 1, 3, 4, 4, 3, 4, 4, 3, 1, 0, 0]);
+            g.r(7, 4 - up, 18, 10 + up, 3);
+            g.r(10, 7 - up, 9, 2, 0);
+            g.r(10, 10 - up, 12, 2, 0);
             g.r(1, 13, 30, 15, 2);
             g.r(1, 13, 30, 2, 3);
             g.r(1, 26, 30, 2, 1);
@@ -406,14 +430,18 @@ pub fn icon(name: &str) -> Icon {
         "editor" => {
             g.r(4, 2, 20, 28, 3);
             g.r(19, 2, 5, 5, 1);
-            for (j, w) in [(8, 10), (12, 14), (16, 9), (20, 12), (24, 7)] {
-                g.r(7, j, w, 2, 1);
+            // the pen writes the lines anew
+            let (row, far) = (of(&[9, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 9]), of(&[0, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 0]));
+            for (i, (j, w)) in [(8, 10), (12, 14), (16, 9), (20, 12), (24, 7)].into_iter().enumerate() {
+                let i = i as i32;
+                g.r(7, j, if i < row { w } else if i == row { w * far / 2 } else { 0 }, 2, 1);
             }
+            let (dx, dy) = if row < 9 { (far * 3 - 8, row * 3 - 8) } else { (0, 0) };
             for i in 0..13 {
-                g.r(28 - i, 9 + i, 3, 3, 2);
+                g.r(28 - i + dx, 9 + i + dy, 3, 3, 2);
             }
-            g.r(14, 22, 3, 3, 0);
-            g.r(28, 7, 3, 3, 3);
+            g.r(14 + dx, 22 + dy, 3, 3, 0);
+            g.r(28 + dx, 7 + dy, 3, 3, 3);
         }
         "machine" => {
             g.each(|x, y| {
@@ -425,13 +453,15 @@ pub fn icon(name: &str) -> Icon {
                 let (s, c) = a.to_radians().sin_cos();
                 g.r((15. + 9. * c) as i32, (17. + 9. * s) as i32, 2, 2, 1);
             }
+            // the needle goes up, trembles, falls
+            let lean = of(&[72, 20, -40, -90, -110, -60, 10, 70, 110, 104, 110, 90, 72]) as f32 / 100.;
             for i in 0..10 {
-                g.r(15 + (i as f32 * 0.72) as i32, 19 - i, 2, 2, 3);
+                g.r(15 + (i as f32 * lean) as i32, 19 - i, 2, 2, 3);
             }
             g.r(14, 18, 5, 4, 3);
         }
         "settings" => g.each(|x, y| {
-            let (d, a) = (x.hypot(y), y.atan2(x));
+            let (d, a) = (x.hypot(y), y.atan2(x) + (n % 8) as f32 * 0.0982);
             if d <= 4.6 {
                 Some(0)
             } else if d <= 8. {
@@ -447,18 +477,29 @@ pub fn icon(name: &str) -> Icon {
             for j in (5..29).step_by(5) {
                 g.r(1, j, 5, 2, 3);
             }
-            for (j, w) in [(8, 13), (13, 15), (18, 9)] {
-                g.r(10, j, w, 2, 1);
+            let on = of(&[99, 2, 6, 10, 13, 18, 22, 26, 30, 34, 38, 99, 99]);
+            for (j, w, from) in [(8, 13, 0), (13, 15, 13), (18, 9, 28)] {
+                g.r(10, j, w.min((on - from).max(0)), 2, 1);
+            }
+            if on < 99 {
+                let (j, x) = if on < 13 { (8, on) } else if on < 28 { (13, on - 13) } else { (18, on - 28) };
+                g.r(10 + x, j - 2, 2, 5, 0);
             }
         }
         "web" => g.each(|x, y| {
             let d = x.hypot(y);
             (d <= 14.5).then_some(if d > 12.7 {
                 3
-            } else if x.abs() < 1.
-                || y.abs() < 1.
+            } else if (if step.is_none() {
+                x.abs() < 1. || ((x / 6.).hypot(y / 14.) - 1.).abs() < 0.16
+            } else {
+                // it turns
+                (0..3).any(|k| {
+                    let a = (k as f32 * 1.0472 + n as f32 * 0.17) % std::f32::consts::PI;
+                    (x - a.cos() * (1. - (y / 14.).powi(2)).max(0.).sqrt() * 13.).abs() < 0.9
+                })
+            }) || y.abs() < 1.
                 || (y.abs() - 7.).abs() < 1.
-                || ((x / 6.).hypot(y / 14.) - 1.).abs() < 0.16
             {
                 2
             } else {
@@ -468,22 +509,28 @@ pub fn icon(name: &str) -> Icon {
         "keys" => {
             g.r(3, 4, 26, 24, 2);
             g.r(3, 26, 26, 3, 1);
-            g.r(6, 5, 20, 17, 3);
+            let k = of(&[0, 2, 3, 1, 0, 0, 2, 3, 1, 0, 0, 0]);
+            g.r(6, 5 + k, 20, 17, 3);
             for i in 0..5 {
-                g.r(15 - i, 9 + i, 2 + 2 * i, 1, 0);
+                g.r(15 - i, 9 + i + k, 2 + 2 * i, 1, 0);
             }
-            g.r(14, 14, 4, 5, 0);
+            g.r(14, 14 + k, 4, 5, 0);
         }
         "chat" => {
             g.r(2, 4, 28, 18, 3);
             g.r(7, 22, 6, 5, 3);
             for i in 0..3 {
-                g.r(8 + i * 6, 11, 4, 4, 1);
+                let up = if step.is_some() && n % 8 == i * 2 + 1 { 3 } else { 0 };
+                g.r(8 + i * 6, 11 - up, 4, 4, 1);
             }
         }
         "trash" => {
-            g.r(12, 2, 8, 2, 2);
-            g.r(5, 4, 22, 3, 3);
+            // it opens its mouth, twice
+            let up = of(&[0, 2, 4, 2, 0, 2, 4, 2, 0, 0, 0, 0]);
+            g.r(12, 2 - up, 8, 2, 2);
+            for i in 0..11 {
+                g.r(5 + 2 * i, 4 - up * i / 10, 2, 3, 3);
+            }
             g.r(7, 9, 18, 20, 2);
             for x in [10, 15, 20] {
                 g.r(x, 11, 2, 15, 0);
@@ -493,7 +540,8 @@ pub fn icon(name: &str) -> Icon {
         "picture" => {
             g.r(2, 4, 28, 24, 3);
             g.r(4, 6, 24, 20, 0);
-            g.r(20, 9, 4, 4, 3);
+            let sun = of(&[9, 11, 13, 16, 19, 21, 21, 18, 15, 12, 9, 7, 8, 9]);
+            g.r(20, sun, 4, 4, 3);
             for i in 0..8 {
                 g.r(5 + i, 24 - i, 1, 2 + i, 2);
                 g.r(20 - i, 24 - i, 1, 2 + i, 2);
@@ -504,11 +552,129 @@ pub fn icon(name: &str) -> Icon {
             }
         }
         "music" => {
-            g.r(10, 4, 18, 4, 3);
-            g.r(10, 4, 3, 20, 3);
-            g.r(25, 4, 3, 17, 3);
-            g.r(4, 21, 9, 7, 2);
-            g.r(19, 18, 9, 7, 2);
+            let (a, b) = (of(&[0, -2, -3, -1, 0, 1]), of(&[0, 1, 0, -2, -3, -1]));
+            g.r(10, 4 + a.min(b), 18, 4, 3);
+            g.r(10, 4 + a, 3, 20, 3);
+            g.r(25, 4 + b, 3, 17, 3);
+            g.r(4, 21 + a, 9, 7, 2);
+            g.r(19, 18 + b, 9, 7, 2);
+        }
+        "calendar" => {
+            g.r(3, 5, 26, 25, 3);
+            g.r(3, 5, 26, 7, 2);
+            for x in [9, 20] {
+                g.r(x, 2, 3, 6, 3);
+                g.r(x + 1, 3, 1, 4, 0);
+            }
+            // a day after the other, and then the page turns
+            let now = of(&[7, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 99, 98, 97, 7, 7]);
+            for i in 0..12 {
+                let (x, y) = (6 + i % 4 * 5, 15 + i / 4 * 5);
+                g.r(x, y, 3, 3, 1);
+                if i == now {
+                    g.r(x - 1, y - 1, 5, 5, 0);
+                }
+            }
+            if now > 90 {
+                let k = (now - 96) * 6;
+                g.r(3, 12, 26, 18, 3);
+                g.r(3, 30 - k, 26, k, 1);
+                g.r(3, 29 - k, 26, 1, 0);
+            }
+        }
+        // it rings: shakes from step to step, and sends its waves out at both sides
+        "reminders" => {
+            let c = n % 24;
+            let rings = step.is_some() && c < 14;
+            let x = if rings { [-2, 0, 2, 0][c as usize % 4] } else { 0 };
+            g.each(|u, v| {
+                let (u, v) = (u - x as f32 * (v + 13.) / 18., v);
+                let w = if v < -2. { 7.5 * (1. - ((v + 2.) / 9.5).powi(2)).max(0.).sqrt() } else { 7.5 + (v + 2.).max(0.) * 0.32 };
+                (v > -11.5 && v < 8. && u.abs() <= w).then_some(if u < -w + 3. { 2 } else { 3 })
+            });
+            g.r(14, 2, 4, 4, 2);
+            g.r(4 + x, 23, 24, 3, 2);
+            g.r(13 - x, 27, 6, 3, 3);
+            if rings {
+                for i in 0..2 {
+                    let l = if c / 2 % 3 > i { 3 } else { 1 };
+                    g.r(4 - i * 4, 11 - i * 3, 2, 7 + i * 6, l as i8);
+                    g.r(26 + i * 4, 11 - i * 3, 2, 7 + i * 6, l as i8);
+                }
+            }
+        }
+        "film" => {
+            g.r(2, 13, 28, 17, 3);
+            g.r(2, 13, 28, 5, 1);
+            for i in 0..4 {
+                g.r(4 + i * 7, 13, 4, 5, 3);
+            }
+            g.r(6, 21, 15, 2, 1);
+            g.r(6, 25, 10, 2, 1);
+            // the clapper
+            let up = of(&[3, 5, 7, 8, 8, 4, 0, 0, 1, 0, 0, 2, 3, 3]);
+            for i in 0..14 {
+                let y = 8 - up * i / 13;
+                g.r(2 + 2 * i, y, 2, 4, if (i / 2) % 2 == 0 { 3 } else { 1 });
+            }
+        }
+        "sun" => g.sun(0., 0., 7.5, step),
+        "moon" => {
+            g.each(|x, y| (x.hypot(y) <= 11. && (x - 5.).hypot(y + 3.) > 9.5).then_some(3));
+            for (i, (x, y)) in [(22, 6), (26, 14), (19, 12)].into_iter().enumerate() {
+                let l = if step.is_some() && (n / 2 + i as i32) % 3 == 0 { 3 } else { 1 };
+                g.r(x, y, 2, 2, l);
+            }
+        }
+        "partly" => {
+            g.sun(5., -5., 5., step);
+            g.cloud(-3 + of(&[0, 0, 1, 1, 2, 2, 2, 1, 1, 0, 0, -1, -1, -1]), 6, 3);
+        }
+        "cloud" => {
+            g.cloud(4 + of(&[0, 0, -1, -1, -2, -2, -1, -1, 0, 0, 1, 1]), -5, 1);
+            g.cloud(-2 + of(&[0, 1, 1, 2, 2, 1, 1, 0, 0, -1, -1, 0]), 3, 3);
+        }
+        "fog" => {
+            g.cloud(0, -5, 2);
+            for i in 0..3 {
+                let k = of(&[0, 1, 2, 3, 2, 1, 0, -1, -2, -3, -2, -1]) * if i == 1 { -1 } else { 1 };
+                g.r(4 + k + i % 2 * 3, 21 + i * 4, 21, 2, 3 - (i == 1) as i8);
+            }
+        }
+        "rain" | "storm" | "snow" => {
+            for i in 0..5 {
+                let (x, k) = (6 + i * 5, (i * 7 + n * if name == "snow" { 1 } else { 2 }) % 13);
+                if name == "snow" {
+                    let x = x + [0, 1, 1, 0, -1, -1][(k as usize / 2) % 6];
+                    g.r(x, 18 + k, 2, 2, 3);
+                } else if name == "rain" || i % 4 != 2 {
+                    g.r(x - k / 4, 18 + k, 1, 4, 2);
+                }
+            }
+            g.cloud(0, -3, 3);
+            if name == "storm" && (step.is_none() || ![2, 3, 5, 6, 7, 8, 9].contains(&(n % 14))) {
+                for (x, y, w) in [(16, 18, 5), (14, 21, 5), (13, 23, 7), (15, 25, 3), (13, 27, 3), (12, 29, 2)] {
+                    g.r(x, y, w, 3, 3);
+                }
+            }
+        }
+        // for a folder with nothing in it
+        "ghost" => {
+            let y = of(&[0, 0, -1, -2, -2, -3, -3, -2, -2, -1]);
+            g.each(|u, v| {
+                let v = v - y as f32;
+                let w = if v < -3. { 9.5 * (1. - ((v + 3.) / 9.5).powi(2)).max(0.).sqrt() } else { 9.5 };
+                let hem = 10. + if ((u + 20.) as i32 / 3 + n / 2) % 2 == 0 { 2. } else { 0. };
+                (v > -12.5 && v < hem && u.abs() <= w).then_some(3)
+            });
+            if of(&[1, 1, 1, 1, 1, 1, 1, 0, 1, 1]) == 1 {
+                g.r(11, 11 + y, 3, 4, 0);
+                g.r(18, 11 + y, 3, 4, 0);
+            } else {
+                g.r(11, 13 + y, 3, 1, 0);
+                g.r(18, 13 + y, 3, 1, 0);
+            }
+            g.r(15, 18 + y, 2, 2, 1);
         }
         _ => {
             g.r(1, 3, 30, 22, 3);
@@ -517,7 +683,7 @@ pub fn icon(name: &str) -> Icon {
                 g.r(6 + i, 8 + i, 2, 1, 3);
                 g.r(6 + i, 14 - i, 2, 1, 3);
             }
-            g.r(14, 15, 8, 2, 2);
+            g.r(14, 15, of(&[8, 0, 2, 2, 4, 6, 6, 8, 8, 0, 8, 0, 8]), 2, 2);
             g.r(12, 25, 8, 3, 1);
             g.r(7, 28, 18, 2, 2);
         }

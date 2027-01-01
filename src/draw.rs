@@ -4,7 +4,7 @@
 //! From the back to the front; whatever is drawn also says what a click there does (`hits`).
 
 use crate::{
-    canvas::{icon, lens, picture, tones, wallpaper, wide, Canvas, Icon, Photo},
+    canvas::{film, icon, lens, picture, tones, wallpaper, wide, Canvas, Icon, Photo},
     desk::{small, Act, Desk, Do, Hit, Inside, Mode, Win},
     motion::{self, both, melt, out, over, part, photo, seen, shape, sheet, whole, Come, From, Go, Sheet, Way, R},
     screen::{Cursor, Geo, Screen},
@@ -15,19 +15,19 @@ use crate::{
 };
 use ratatui_core::{buffer::Buffer, layout::Rect, style::Color};
 
-struct Pen<'a> {
-    c: Canvas,
+pub struct Pen<'a> {
+    pub c: Canvas,
     buf: Buffer,
     hits: Vec<Hit>,
-    g: Geo,
-    paper: bool,
-    round: bool,
+    pub g: Geo,
+    pub paper: bool,
+    pub round: bool,
     caps: bool,
     /// 0 none, 1 what floats, 2 shells too
     glass: u8,
     /// the screen before a panel came, while it comes
     before: Option<(Canvas, Buffer)>,
-    d: &'a Desk,
+    pub d: &'a Desk,
 }
 
 /// The first character inside a window.
@@ -53,10 +53,55 @@ pub fn page(w: &Win, g: &Geo, alone: bool) -> R {
     let (ww, h, bar) = (w.w * g.cw / g.p, w.h * g.ch / g.p, 2 * g.ch / g.p);
     (x + 1, y + bar + TOOLS, ww - 2, h - bar - TOOLS - 5)
 }
-const TOOLS: i32 = 18;
+pub const TOOLS: i32 = 18;
 
 impl Pen<'_> {
-    fn hit(&mut self, r: R, act: Act) {
+    // what the small programs use
+    pub fn quiet(&self) -> u8 {
+        if self.paper { QUIET } else { TEXT }
+    }
+    /// a field under something, the ground of bars, their edges, and what stands out
+    pub fn soft(&self) -> u8 {
+        if self.paper { LIFT } else { DEEP }
+    }
+    pub fn ground(&self) -> u8 {
+        if self.paper { GROUND } else { LIFT }
+    }
+    pub fn line(&self) -> u8 {
+        if self.paper { TOP } else { QUIET }
+    }
+    pub fn ink(&self) -> u8 {
+        if self.paper { TOP } else { TEXT }
+    }
+    pub fn touch(&mut self, r: R, id: u64, n: usize) {
+        self.hit(r, Act::App(id, n));
+    }
+    pub fn over(&self, id: u64, n: usize) -> bool {
+        self.at(&Act::App(id, n))
+    }
+    /// How far something is that began then, and waits `late` ms before it moves. Where nothing moves it is done.
+    pub fn part(&self, begun: std::time::Instant, ms: f32, late: f32) -> f32 {
+        if self.d.lively() { ((begun.elapsed().as_secs_f32() * 1000. - late) / ms).clamp(0., 1.) } else { 1. }
+    }
+    pub fn film(&self, a: &Act) -> Option<i32> {
+        self.d.film(a)
+    }
+    pub fn plays(&self, id: u64) -> Option<i32> {
+        self.d.plays(id)
+    }
+    /// A few pixels fly off.
+    pub fn burst(&mut self, x: i32, y: i32, t: f32) {
+        if t <= 0. || t >= 1. || self.c.plain() {
+            return;
+        }
+        for i in 0..11 {
+            let (a, far) = (i as f32 * 0.571 + crate::canvas::hash(i, 5, 3), 8. + 12. * crate::canvas::hash(i, 9, 7));
+            let (px, py) = (x as f32 + a.cos() * far * out(t), y as f32 + a.sin() * far * out(t) + 9. * t * t);
+            let n = if t < 0.55 { 2 } else { 1 };
+            self.c.rect(px as i32, py as i32, n, n, if i % 3 == 0 { TEXT } else { TOP });
+        }
+    }
+    pub fn hit(&mut self, r: R, act: Act) {
         self.hits.push(Hit { r, act });
     }
     /// Takes away the characters under a field, so that it can be seen.
@@ -113,7 +158,7 @@ impl Pen<'_> {
         }
     }
     /// A field that floats: a menu, the search, a note.
-    fn float(&mut self, r: R) {
+    pub fn float(&mut self, r: R) {
         let edge = if self.paper { TOP } else { TEXT };
         if self.glass > 0 {
             self.shadow(r);
@@ -134,7 +179,7 @@ impl Pen<'_> {
     fn chosen(&mut self, (x, y, w, h): R) {
         self.c.field(x, y, w, h, SEL, SEL, self.round);
     }
-    fn at(&self, a: &Act) -> bool {
+    pub fn at(&self, a: &Act) -> bool {
         self.d.over.as_ref() == Some(a)
     }
     /// How far a click on this is past, 1 right after it.
@@ -270,11 +315,18 @@ pub fn snap(d: &Desk, i: usize) -> (Sheet, R) {
     (s, r)
 }
 fn alone(d: &Desk, i: usize, front: bool) -> (Sheet, R, Vec<Hit>) {
-    let (g, look) = (d.geo, d.store.config.look());
+    let g = d.geo;
     let mut c = g.canvas();
     c.a.fill(motion::NONE);
     let w = &d.wins[i];
-    let mut p = Pen {
+    let mut p = pen(c, d, 0);
+    window(&mut p, w, front);
+    let r = frame_of(w, &g);
+    (sheet(&p.c, &p.buf, &d.pal, &g, r), r, p.hits)
+}
+fn pen(c: Canvas, d: &Desk, glass: u8) -> Pen<'_> {
+    let (g, look) = (d.geo, d.store.config.look());
+    Pen {
         c,
         buf: Buffer::empty(Rect::new(0, 0, g.cols as u16, g.rows as u16)),
         hits: vec![],
@@ -282,13 +334,10 @@ fn alone(d: &Desk, i: usize, front: bool) -> (Sheet, R, Vec<Hit>) {
         paper: d.store.config.paper(),
         round: look.corners == "round",
         caps: look.letters == "capitals",
-        glass: 0,
+        glass,
         before: None,
         d,
-    };
-    window(&mut p, w, front);
-    let r = frame_of(w, &g);
-    (sheet(&p.c, &p.buf, &d.pal, &g, r), r, p.hits)
+    }
 }
 fn frame_of(w: &Win, g: &Geo) -> R {
     (
@@ -353,22 +402,27 @@ pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
         }
     }
     let mut c = std::mem::take(&mut d.canvas);
-    c.copy(d.paper.as_ref().unwrap());
-    let mut p = Pen {
-        c,
-        buf: Buffer::empty(Rect::new(0, 0, g.cols as u16, g.rows as u16)),
-        hits: vec![],
-        g,
-        paper,
-        round: look.corners == "round",
-        caps: look.letters == "capitals",
-        glass: if g.pixels { match look.glass.as_str() { "off" => 0, "all" => 2, _ => 1 } } else { 0 },
-        before: None,
-        d,
-    };
+    let glass = if g.pixels { match look.glass.as_str() { "off" => 0, "all" => 2, _ => 1 } } else { 0 };
+    // the widgets are drawn once, and again when they move or something on them is new
+    let live = c.plain() || d.lively() && part(d.widgets_since, 900.) < 1. || matches!(d.over, Some(Act::Widget(_)));
+    if !live && d.under.is_none() {
+        let mut p = pen(d.paper.as_ref().unwrap().twin(), d, glass);
+        p.c.still = false;
+        crate::widgets::all(&mut p);
+        let hits = p.hits.into_iter().map(|h| (h.r, h.act)).collect();
+        d.under = Some((p.c, hits));
+    }
+    let alone = d.alone();
+    let under = d.under.as_ref().filter(|_| !live && alone.is_none());
+    c.copy(under.map_or(d.paper.as_ref().unwrap(), |u| &u.0));
+    let mut p = pen(c, d, glass);
+    match under {
+        Some(u) => p.hits.extend(u.1.iter().map(|(r, a)| Hit { r: *r, act: a.clone() })),
+        None if alone.is_none() => crate::widgets::all(&mut p),
+        _ => {}
+    }
     let here = d.here();
     let front = d.front();
-    let alone = d.alone();
     let mut cursor = None;
     if let Some(i) = alone {
         cursor = focus(&mut p, &d.wins[i]);
@@ -430,6 +484,14 @@ pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
         Mode::Control { at } => (Some(control(&mut p, *at)), (16, -4)),
         Mode::Search { text, at } => (Some(search(&mut p, text, *at)), (0, -12)),
         Mode::Icon { n, at } => (icon_menu(&mut p, *n, *at), (0, 8)),
+        Mode::File { row, at, place } => {
+            let rows = d.file_menu(*row);
+            let (w, h) = rows_size(&p, &rows);
+            let (x, y) = (place.0.min(p.c.w - w - 2).max(0), place.1.min(p.c.h - h - 3).max(2 * g.ch / g.p));
+            let r = if p.c.plain() { (x / 4 * 4, y / 8 * 8, w, h) } else { (x, y, w, h) };
+            menu_rows(&mut p, r, &rows, *at);
+            (Some(r), (0, -6))
+        }
         _ => (None, (0, 0)),
     };
     if let (Some(r), Some(b)) = (r, p.before.take()) {
@@ -439,17 +501,39 @@ pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
     let mut noted = None;
     if let Some((t, since)) = &d.note {
         let t: String = t.chars().take(((p.c.w - 24) / 6) as usize).collect();
-        let w = wide(&t) + 16;
+        // a reminder comes with its bell
+        let bell = d.ring.filter(|_| !p.c.plain());
+        let (w, h) = if bell.is_some() { (wide(&t) + 60, 42) } else { (wide(&t) + 16, 17) };
         let y = 2 * g.ch / g.p + 6;
-        let r = (p.c.w - w - 8, y, w, 17);
+        let r = (p.c.w - w - 8, y, w, h);
         let come = part(*since, motion::PANEL);
         let before = (lively && come < 1.).then(|| (p.c.twin(), p.buf.clone()));
         p.float(r);
-        p.c.text(r.0 + 8, y + 5, &t, TOP);
+        if let Some(since) = bell {
+            let n = lively.then(|| (since.elapsed().as_millis() / 90) as i32);
+            p.c.icon(r.0 + 8, y + 5, &film("reminders", n), 1, paper);
+        }
+        p.c.text(r.0 + if bell.is_some() { 50 } else { 8 }, y + (h - 7) / 2, &t, TOP);
         if let Some(b) = before {
             p.arrive(r, &b, come, (18, 0));
         }
         noted = Some(r);
+    }
+    // what is carried swings a little under the hand
+    if let Some((name, n)) = d.carried() {
+        let (x, y) = (d.pointer.0 as f32 / g.p as f32, d.pointer.1 as f32 / g.p as f32);
+        let t = d.begun.elapsed().as_secs_f32();
+        if p.c.plain() {
+            p.c.text(x as i32 + 8, y as i32, name, TOP);
+        } else {
+            p.stamp(x - 12. + (t * 9.).sin() * 2., y - 8. + (t * 7.).cos() * 1.5, 0.85, &icon(name));
+            if n > 1 {
+                let (t, x, y) = (n.to_string(), x as i32 + 12, y as i32 - 10);
+                let w = wide(&t) + 8;
+                p.c.field(x, y, w, 13, SEL, SEL, true);
+                p.c.text(x + 4, y + 3, &t, GROUND);
+            }
+        }
     }
     // where it was clicked, or a program begins: a few pixels fly off
     for (at, since) in &d.sparks {
@@ -524,7 +608,8 @@ fn focus(p: &mut Pen, w: &Win) -> Option<Cursor> {
         }
         Inside::Web(t) => web(p, w, t, true),
         Inside::Files(f) => folder(p, w.id, f, (0, 0, r.2, r.3), true),
-        Inside::Machine => machine(p, (r.2 / 4, r.3 / 5, r.2 / 2, r.3 * 3 / 5)),
+        Inside::App(a) => a.draw(p, w.id, r, true),
+        Inside::Machine => machine(p, w, (r.2 / 5, r.3 / 8, r.2 * 3 / 5, r.3 * 3 / 4)),
     }
     None
 }
@@ -606,6 +691,7 @@ fn control(p: &mut Pen, at: usize) -> R {
     }
     let mut y = r.1 + if plain { 9 } else { 10 } + down * (th + gap);
     for (name, v, value) in meters {
+        let v = v * over(p.part(p.d.panel_since, 420., 120.));
         let name = p.say(name);
         p.c.text(r.0 + 8, y, &name, TEXT);
         p.c.right(r.0 + w - 8, y, &value, TOP);
@@ -793,7 +879,8 @@ fn window(p: &mut Pen, w: &Win, front: bool) -> Option<Cursor> {
         ),
         Inside::Web(t) => web(p, w, t, false),
         Inside::Files(f) => folder(p, w.id, f, (x + 1, y + bar + 1, ww - 2, h - bar - 6), front),
-        Inside::Machine => machine(p, (x + 8, y + bar + 8, ww - 16, h - bar - 14)),
+        Inside::App(a) => a.draw(p, w.id, (x + 1, y + bar + 1, ww - 2, h - bar - 6), front),
+        Inside::Machine => machine(p, w, (x + 9, y + bar + 8, ww - 18, h - bar - 14)),
     }
     None
 }
@@ -812,6 +899,17 @@ fn sign(name: &str) -> [&'static str; 8] {
         "web" => ["..#####..", ".#..#..#.", "#...#...#", "#########", "#...#...#", ".#..#..#.", "..#####..", "........."],
         "shell" => ["#########", "#.......#", "#.#.....#", "#..#....#", "#.#..##.#", "#.......#", "#########", "........."],
         "files" => [".###.....", "#########", "#########", "#########", "#########", "#########", "#########", "........."],
+        "film" => ["#########", "#.#.#.#.#", "#########", "#.......#", "#.......#", "#########", "#.#.#.#.#", "#########"],
+        "back" => [".....#...", "....##...", "...###...", "..####...", "...###...", "....##...", ".....#...", "........."],
+        "next" => ["...#.....", "...##....", "...###...", "...####..", "...###...", "...##....", "...#.....", "........."],
+        "close" => [".........", ".##...##.", "..##.##..", "...###...", "..##.##..", ".##...##.", ".........", "........."],
+        "write" => [".......#.", "......###", ".....###.", "....###..", "...###...", "..###....", "..##.....", "#########"],
+        "less" => [".........", ".........", ".........", ".#######.", ".#######.", ".........", ".........", "........."],
+        "more" => ["....#....", "....#....", "....#....", ".#######.", "....#....", "....#....", "....#....", "........."],
+        "fit" => ["###...###", "#.......#", "#.......#", ".........", ".........", "#.......#", "#.......#", "###...###"],
+        "turn" => ["...###.#.", "..#...##.", ".#...###.", ".#.......", ".#.....#.", "..#...#..", "...###...", "........."],
+        "play" => ["..#......", "..###....", "..#####..", "..######.", "..#####..", "..###....", "..#......", "........."],
+        "pause" => ["..##.##..", "..##.##..", "..##.##..", "..##.##..", "..##.##..", "..##.##..", "..##.##..", "........."],
         "icons" => ["###...###", "###...###", "###...###", ".........", ".........", "###...###", "###...###", "###...###"],
         "list" => ["#.#######", ".........", "#.#######", ".........", ".........", "#.#######", ".........", "#.#######"],
         _ => [".#####...", ".#...##..", ".#...###.", ".#.....#.", ".#.....#.", ".#.....#.", ".#######.", "........."],
@@ -824,8 +922,55 @@ fn mark(p: &mut Pen, name: &str, x: i32, y: i32, ink: u8) {
         }
     }
 }
+/// The bar over a small program.
+pub fn tools(p: &mut Pen, (x, y, w): (i32, i32, i32)) {
+    let (ground, line) = (p.ground(), p.line());
+    p.c.rect(x, y, w, TOOLS, ground);
+    p.c.rect(x, y + TOOLS - 1, w, 1, line);
+    p.hit((x, y, w, TOOLS), Act::Nothing);
+}
+/// Something to press: one of the signs, or a word.
+pub fn tool(p: &mut Pen, id: u64, n: usize, x: i32, y: i32, name: &str, on: bool) {
+    const SIGNS: [&str; 11] = ["back", "next", "close", "write", "trash", "less", "more", "fit", "turn", "play", "pause"];
+    let is = SIGNS.iter().position(|s| *s == name);
+    let (soft, line, quiet) = (p.soft(), p.line(), p.quiet());
+    let w = if is.is_some() { 17 } else { p.c.wide(name) + 9 };
+    let over = p.over(id, n);
+    let act = Act::App(id, n);
+    let down = (p.pressed(&act) * 2.).round() as i32;
+    if !p.c.plain() && (over || on || is.is_none()) {
+        let edge = if on || over || is.is_none() { line } else { soft };
+        p.c.field(x, y + 2 + down / 2, w, 13 - down, if on { SEL } else { soft }, edge, p.round);
+    }
+    let ink = if on { GROUND } else if over { TOP } else { quiet };
+    match is {
+        Some(k) if p.c.plain() => p.c.text(x, y + 1, ["<", ">", "x", "+", "x", "-", "+", "#", "r", ">", "="][k], if over { TOP } else { quiet }),
+        // it nods when the hand comes
+        Some(_) => mark(p, name, x + 4, y + 4 + down - over as i32, ink),
+        None => p.c.text(x + 5, y + if p.c.plain() { 1 } else { 5 }, name, if p.c.plain() && on { TOP } else { ink }),
+    }
+    p.hit((x - 1, y, w + 2, TOOLS), act);
+}
+/// A line to write in.
+pub fn entry(p: &mut Pen, (x, y, w): (i32, i32, i32), text: &str, hint: &str, front: bool) {
+    let (line, quiet) = (p.line(), p.quiet());
+    let plain = p.c.plain();
+    p.c.field(x, y, w, if plain { 8 } else { 15 }, GROUND, if front { TOP } else { line }, p.round);
+    let one = (p.c.wide("mm") - p.c.wide("m")).max(1);
+    let room = ((w - 16) / one).max(1) as usize;
+    let t: String = text.chars().skip(text.chars().count().saturating_sub(room)).collect();
+    let ty = y + if plain { 0 } else { 4 };
+    if t.is_empty() {
+        let hint = short(p, hint, w - 18);
+        p.c.text(x + 11, ty, &hint, if plain { QUIET } else { quiet });
+    }
+    p.c.text(x + 5, ty, &t, TOP);
+    if front {
+        p.c.rect(x + 6 + t.chars().count() as i32 * one, ty - 1, if plain { 4 } else { 1 }, if plain { 8 } else { 9 }, TOP);
+    }
+}
 /// What does not fit ends in two dots.
-fn short(p: &Pen, t: &str, room: i32) -> String {
+pub fn short(p: &Pen, t: &str, room: i32) -> String {
     if p.c.wide(t) <= room {
         return t.into();
     }
@@ -859,7 +1004,8 @@ fn folder(p: &mut Pen, id: u64, f: &Files, (x, y, w, h): R, front: bool) {
         p.hit((bx - 4, y, 16, TOOLS), act);
     }
     let n = f.all.len();
-    p.c.text(x + 44, y + if plain { 1 } else { 5 }, &if n == 1 { "1 thing".to_string() } else { format!("{n} things") }, quiet);
+    let many = f.picked.len();
+    p.c.text(x + 44, y + if plain { 1 } else { 5 }, &if many > 1 { format!("{many} of {n} chosen") } else if n == 1 { "1 thing".to_string() } else { format!("{n} things") }, quiet);
     for (k, name) in [(2, "icons"), (3, "list")] {
         let (bx, act, on) = (x + w - 42 + (k - 2) * 20, Act::Folder(id, k as u8), list == (k == 3));
         if on || p.at(&act) {
@@ -932,13 +1078,18 @@ fn folder(p: &mut Pen, id: u64, f: &Files, (x, y, w, h): R, front: bool) {
         x += side;
         w -= side;
     }
+    p.hit((x, y, w, h), Act::Inside(id)); // where nothing lies
     f.across.set(if list { 1 } else { across(w) as usize });
     if let Some(t) = &f.trouble {
         p.c.middle(x, y + h / 2, w, t, quiet);
         return;
     }
     if n == 0 {
-        p.c.middle(x, y + h / 2, w, "Nothing in here", quiet);
+        if !f.busy && !plain && h > 70 {
+            // somebody lives here
+            p.c.icon(x + w / 2 - 16, y + h / 2 - 40, &film("ghost", p.plays(id)), 1, p.paper);
+        }
+        p.c.middle(x, y + h / 2, w, if f.busy { "One moment" } else { "Nothing in here" }, quiet);
         return;
     }
     let bar = |p: &mut Pen, first: usize, fit: usize, rows: usize, top: i32| {
@@ -949,6 +1100,7 @@ fn folder(p: &mut Pen, id: u64, f: &Files, (x, y, w, h): R, front: bool) {
             p.c.rect(x + w - 4, top + a, 2, b, QUIET);
         }
     };
+    let cut = |p: &Pen, name: &str| p.d.clip.as_ref().is_some_and(|c| c.1 && c.0.contains(&f.dir.join(name)));
     // the chosen one is always seen
     let see = |row: usize, fit: usize, rows: usize| (row + 1).saturating_sub(fit).max(row.saturating_sub(fit / 2).min(rows.saturating_sub(fit)));
     if list {
@@ -976,22 +1128,36 @@ fn folder(p: &mut Pen, id: u64, f: &Files, (x, y, w, h): R, front: bool) {
         let fit = ((h - 17) / step).max(1) as usize;
         let first = see(f.at, fit, n);
         for (k, e) in f.all.iter().enumerate().skip(first).take(fit) {
-            let (ry, on, act) = (top + (k - first) as i32 * step, k == f.at, Act::Row(id, k));
+            let (ry, on, act) = (top + (k - first) as i32 * step, k == f.at || f.picked.contains(&e.name), Act::Row(id, k));
+            p.hit((x, ry, w, step), act.clone());
+            // the rows come in one after the other
+            let come = p.part(f.since, 200., (k - first).min(40) as f32 * 14.);
+            if come <= 0. {
+                continue;
+            }
+            let x0 = x;
+            let x = x + ((1. - out(come)) * 26.) as i32;
             if on {
                 let c = if front { SEL } else { soft };
-                p.c.field(x + 4, ry, w - 11, step, c, c, p.round);
+                p.c.field(x0 + 4, ry, w - 11, step, c, c, p.round);
             } else if p.at(&act) {
-                p.c.field(x + 4, ry, w - 11, step, soft, soft, p.round);
+                p.c.field(x0 + 4, ry, w - 11, step, soft, soft, p.round);
             }
-            let (ink, dim) = if on && front { (GROUND, GROUND) } else { (TOP, quiet) };
+            let (ink, dim) = if on && front { (GROUND, GROUND) } else if cut(p, &e.name) { (QUIET, QUIET) } else { (TOP, quiet) };
             if !plain {
-                mark(p, e.icon, x + 9, ry + 3, if on && front { GROUND } else { TEXT });
+                let hop = p.film(&act).map_or(0, |n| [0, 1, 2, 1, 0, 0, 0, 0][n as usize % 8]);
+                mark(p, e.icon, x + 9, ry + 3 - hop, if on && front { GROUND } else { TEXT });
             }
             let ty = ry + if plain { 0 } else { 4 };
-            let name = short(p, &e.name, end - x - 26);
-            p.c.text(x + 24, ty, &name, ink);
+            match f.typing.as_ref().filter(|_| k == f.at) {
+                Some(t) => entry(p, (x + 20, ry - !plain as i32, end - x - 20), t, "A name", true),
+                None => {
+                    let name = short(p, &e.name, end - x - 26);
+                    p.c.text(x + 24, ty, &name, ink);
+                }
+            }
             if date {
-                p.c.text(end + 6, ty, &crate::machine::when(e.when), dim);
+                p.c.text(end + 6, ty, &if e.when == 0 { "..".into() } else { crate::machine::when(e.when) }, dim);
             }
             if size {
                 let s = if e.dir { "--".into() } else { crate::files::size(e.size) };
@@ -1000,7 +1166,6 @@ fn folder(p: &mut Pen, id: u64, f: &Files, (x, y, w, h): R, front: bool) {
             if sort {
                 p.c.text(sx + 6, ty, crate::files::sort(e), dim);
             }
-            p.hit((x, ry, w, step), act);
         }
         return bar(p, first, fit, n, top);
     }
@@ -1012,10 +1177,25 @@ fn folder(p: &mut Pen, id: u64, f: &Files, (x, y, w, h): R, front: bool) {
     for (k, e) in f.all.iter().enumerate().skip(first * cols as usize).take(fit * cols as usize) {
         let (i, j) = (k as i32 % cols, k as i32 / cols - first as i32);
         let (cx, cy) = (x + i * wide_one + wide_one / 2, top + j * step);
-        if p.at(&Act::Row(id, k)) && !plain {
-            p.c.field(cx - 21, cy - 4, 42, 38, soft, soft, p.round);
+        let act = Act::Row(id, k);
+        p.hit((x + i * wide_one, cy - 2, wide_one, step), act.clone());
+        // they drop in, from the left above to the right below
+        let come = p.part(f.since, 240., ((i + j * 2) * 34).min(600) as f32);
+        if come <= 0. {
+            continue;
         }
-        p.c.icon(cx - 16, cy, &icon(e.icon), 1, p.paper);
+        let picked = f.picked.contains(&e.name);
+        if (p.at(&act) || picked) && !plain {
+            p.c.field(cx - 21, cy - 4, 42, 38, soft, if picked { line } else { soft }, p.round);
+        }
+        // under the hand each one shows what it is
+        let (drop, held) = (((1. - over(come)) * 16.) as i32, (p.pressed(&act) * 2.) as i32);
+        p.c.icon(cx - 16, cy - drop + held, &film(e.icon, p.film(&act)), 1, p.paper);
+        if let Some(t) = f.typing.as_ref().filter(|_| k == f.at) {
+            let ww = (p.c.wide(t) + 24).clamp(60, 150).min(w - 8);
+            entry(p, ((cx - ww / 2).clamp(x + 3, x + w - ww - 5), cy + 32, ww), t, "A name", true);
+            continue;
+        }
         let name = short(p, &e.name, wide_one - 6);
         let ww = p.c.wide(&name);
         let on = k == f.at;
@@ -1023,8 +1203,7 @@ fn folder(p: &mut Pen, id: u64, f: &Files, (x, y, w, h): R, front: bool) {
             let c = if front { SEL } else { soft };
             p.c.field(cx - ww / 2 - 4, cy + 34, ww + 8, 11, c, c, p.round);
         }
-        p.c.text(cx - ww / 2, cy + 36, &name, if on && front { GROUND } else { TOP });
-        p.hit((x + i * wide_one, cy - 2, wide_one, step), Act::Row(id, k));
+        p.c.text(cx - ww / 2, cy + 36, &name, if on && front { GROUND } else if cut(p, &e.name) { QUIET } else { TOP });
     }
     bar(p, first, fit, rows, top);
 }
@@ -1147,6 +1326,14 @@ fn bar(p: &mut Pen) {
                 let (a, b) = ((i - 4) as f32, (j - 4) as f32);
                 if a.hypot(b) <= 4.2 && (a - 2.4).hypot(b + 1.4) > 3.6 {
                     p.c.dot(6 + i, y - 1 + j, TOP);
+                }
+            }
+        }
+        // stars come out beside it
+        if let Some(n) = p.film(&Act::Bar(0)) {
+            for (k, (i, j)) in [(12, 1), (15, 5), (11, 7)].into_iter().enumerate() {
+                if (n / 2 + k as i32) % 3 != 0 {
+                    p.c.rect(5 + i, y - 1 + j, 1 + (n / 2 + k as i32) % 3 / 2, 1, TOP);
                 }
             }
         }
@@ -1365,7 +1552,7 @@ fn dock(p: &mut Pen) {
         });
         let held = p.pressed(&Act::Dock(i));
         let z2 = z * (1. - 0.16 * held);
-        let g = icon(&a.icon);
+        let g = film(&a.icon, p.film(&Act::Dock(i)));
         let side = 34. * z2;
         let mut top = iy;
         if p.c.plain() || (z2 == 1. && hop < 0.5) {
@@ -1534,76 +1721,119 @@ fn search(p: &mut Pen, text: &str, at: usize) -> R {
     }
     p.c.rect(x + list + 10, y + 36, 1, h - 42, QUIET);
     if let Some(it) = all.get(at) {
-        p.c.icon(x + w - 72, y + 42, &icon(&it.icon), 2, p.paper);
+        p.c.icon(x + w - 72, y + 42, &film(&it.icon, p.film(&Act::Found(at))), 2, p.paper);
     }
     r
 }
 
-fn machine(p: &mut Pen, (x, y, w, h): R) {
-    let y = if p.c.plain() { y / 8 * 8 } else { y };
-    let m = p.d.machine.clone();
+/// A cat that runs as fast as the processor does.
+fn cat(p: &mut Pen, x: i32, y: i32, n: i32, l: u8) {
+    let up = [0, 1, 1, 0][n as usize % 4];
+    p.c.rect(x + 4, y + 4 - up, 11, 5, l);
+    p.c.rect(x + 13, y + 1 - up, 6, 6, l);
+    p.c.rect(x + 13, y - 1 - up, 1, 2, l);
+    p.c.rect(x + 18, y - 1 - up, 1, 2, l);
+    p.c.rect(x + 17, y + 3 - up, 1, 1, GROUND);
+    for (i, t) in [[3, 2, 1, 0], [4, 3, 3, 3], [5, 5, 5, 4], [3, 3, 2, 2]][n as usize % 4].into_iter().enumerate() {
+        p.c.rect(x + 3 - i as i32, y + t - up, 1, 2, l);
+    }
+    for (i, k) in [[0, 2, 9, 11], [-1, 4, 7, 13], [1, 2, 9, 10], [3, 1, 11, 9]][n as usize % 4].into_iter().enumerate() {
+        p.c.rect(x + 4 + k, y + 9 - up, 1, if (n + i as i32) % 4 == 1 { 2 } else { 3 } + up, l);
+    }
+}
+fn machine(p: &mut Pen, win: &Win, (x, y, w, h): R) {
+    let plain = p.c.plain();
+    let y = if plain { (y + 7) / 8 * 8 } else { y };
+    let (m, quiet, soft, ink) = (p.d.machine.clone(), p.quiet(), p.soft(), p.ink());
+    let end = y + h;
     let mut j = y;
-    let mut row = |p: &mut Pen, name: &str, value: String, share: Option<f32>| {
-        let need = if share.is_some() {
-            24
-        } else if p.c.plain() {
-            16
-        } else {
-            13
-        };
-        if j + need > y + h + 6 {
+    // three meters that fill up, with a little too much at first
+    let of = |a: f32, b: f32| if b >= 1000. { format!("{:.2} of {:.2} TB", a / 1000., b / 1000.) } else if b >= 100. { format!("{a:.0} of {b:.0} GB") } else { format!("{a:.1} of {b:.1} GB") };
+    let meters = [
+        ("Processor", m.load, format!("{} cores", m.cores)),
+        ("Memory", m.memory.map(|(a, b)| a / b), m.memory.map_or(String::new(), |(a, b)| of(a, b))),
+        ("Disk", m.disk, m.room.map_or(String::new(), |(a, b)| of(a, b))),
+    ];
+    for (k, (name, v, more)) in meters.into_iter().enumerate() {
+        let Some(v) = v else { continue };
+        if j + 24 > end {
             return;
         }
         let name = p.say(name);
-        p.c.text(x, j, &name, TEXT);
-        p.c.right(x + w, j, &value, TOP);
-        if let Some(v) = share {
-            let n = w / 10;
-            for i in 0..n {
-                let on = (i as f32) < v * n as f32;
-                p.c.rect(
-                    x + i * 10,
-                    j + 10,
-                    9,
-                    6,
-                    if !on {
-                        LIFT
-                    } else if p.paper {
-                        TOP
-                    } else if i as f32 + 1. < v * n as f32 {
-                        TEXT
-                    } else {
-                        TOP
-                    },
-                );
-            }
+        p.c.text(x, j, &name, TOP);
+        p.c.text(x + 62, j, &more, quiet);
+        p.c.right(x + w, j, &format!("{:.0}%", v * 100.), TOP);
+        let n = w / 7;
+        let v = v * over(p.part(win.since, 520., k as f32 * 110.));
+        for i in 0..n {
+            let on = (i as f32) < v * n as f32;
+            p.c.rect(x + i * 7, j + if plain { 8 } else { 10 }, 6, 6, if on { ink } else { soft });
         }
-        j += need;
-    };
-    if let Some(v) = m.load {
-        row(p, "Processor", format!("{:.0}%", v * 100.), Some(v));
+        j += 24;
     }
-    if let Some((a, b)) = m.memory {
-        row(p, "Memory", format!("{a:.1} of {b:.1} GB"), Some(a / b));
+    // how busy it was in the last minutes, and the cat on top of it
+    let high = if plain { 24 } else { 40 };
+    if j + high + 4 <= end {
+        let name = p.say("Last three minutes");
+        p.c.text(x, j + 1, &name, quiet);
+        let (top, low) = (j + 12, j + high);
+        let n = (w / 3).min(90);
+        let past: Vec<f32> = m.past.iter().rev().take(n as usize).copied().collect();
+        let come = p.part(win.since, 600., 200.);
+        p.c.rect(x, low, w, 1, p.line());
+        for (i, v) in past.iter().enumerate() {
+            let b = (v * out(come) * (low - top) as f32).round() as i32;
+            p.c.rect(x + w - 3 * (i as i32 + 1), low - b.max(1), 2, b.max(1), ink);
+        }
+        if !plain {
+            let load = m.load.unwrap_or(0.);
+            // steps of a film: at rest it strolls, under load it runs
+            let n = p.plays(win.id).map_or(0, |n| if load > 0.5 { n } else if load > 0.15 { n / 2 } else { n / 4 });
+            cat(p, x + w - 24, j - 2, n, TOP);
+        }
+        j += high + 7;
     }
-    if let Some(v) = m.disk {
-        row(p, "Disk", format!("{:.0}% full", v * 100.), Some(v));
-    }
-    if let Some(v) = m.heat {
-        row(p, "Temperature", format!("{v} C"), None);
-    }
-    if let Some(s) = m.up {
+    let speed = |v: f32| format!("{}/s", crate::files::size(v as u64));
+    let up = m.up.map(|s| {
         let (d, h, m) = (s / 86400, s / 3600 % 24, s / 60 % 60);
-        row(
-            p,
-            "Running for",
-            if d > 0 {
-                format!("{d} days {h} h")
-            } else {
-                format!("{h} h {m} min")
-            },
-            None,
-        );
+        if d > 0 { format!("{d} d {h} h") } else { format!("{h} h {m} min") }
+    });
+    let rows = [
+        ("Network in", m.net.map(|n| speed(n.0))),
+        ("Network out", m.net.map(|n| speed(n.1))),
+        ("Temperature", m.heat.map(|t| format!("{t} C"))),
+        ("Running for", up),
+        ("System", Some(m.system.clone())),
+    ];
+    let step = if plain { 8 } else { 12 };
+    // the busiest programs beside that, if there is room, else below
+    let half = if w >= 236 { (w - 14) / 2 } else { w };
+    let y2 = j;
+    for (name, v) in rows {
+        let Some(v) = v else { continue };
+        if j + step > end {
+            break;
+        }
+        let name = p.say(name);
+        p.c.text(x, j, &name, quiet);
+        let v = short(p, &v, half - p.c.wide(&name) - 6);
+        p.c.right(x + half, j, &v, TOP);
+        j += step;
+    }
+    let (x, w, mut j) = if half < w { (x + half + 14, half, y2) } else { (x, w, j + 4) };
+    let name = p.say("Busiest programs");
+    let top = m.top();
+    if j + 2 * step <= end && !top.is_empty() {
+        p.c.text(x, j, &name, quiet);
+        for (n, v) in top {
+            j += step;
+            if j + step > end + 4 {
+                break;
+            }
+            let n = short(p, &n, w - 36);
+            p.c.text(x, j, &n, TOP);
+            p.c.right(x + w, j, &format!("{v:.0}%"), TOP);
+        }
     }
 }
 
@@ -1671,8 +1901,17 @@ fn settings_page(
             .saturating_sub(fit)
             .min(rows.len().saturating_sub(fit)),
     );
+    let since = d.wins.iter().find(|w| w.id == id).map_or(d.begun, |w| w.since);
+    let x0 = x;
     for (k, (i, r)) in rows.iter().enumerate().skip(first).take(fit).enumerate() {
         let ry = y0 + k as i32 * step;
+        // the rows of a page come one after the other
+        let come = p.part(since, 200., k as f32 * 26.);
+        let x = x0 + ((1. - out(come)) * 22.) as i32;
+        if come <= 0. {
+            p.hit((x0 + 4, ry, list, step), Act::Row(id, i));
+            continue;
+        }
         let on = i == row;
         if on {
             if plain {

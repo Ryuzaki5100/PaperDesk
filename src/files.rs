@@ -4,7 +4,8 @@ use std::{
     cell::Cell,
     fs, io,
     path::{Path, PathBuf},
-    time::SystemTime,
+    sync::mpsc::{sync_channel, Receiver, TryRecvError},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub struct Entry {
@@ -30,11 +31,81 @@ pub struct Files {
     pub hidden: bool,
     pub trouble: Option<String>,
     seen: Option<SystemTime>,
+    /// what comes from the one that reads; a large folder, or a slow disk, holds up nothing else
+    news: Option<Receiver<News>>,
+    /// the one to be chosen once it is there
+    want: Option<String>,
+    /// since when this folder is shown, and whether its names are there
+    pub since: Instant,
+    pub busy: bool,
+    /// those that are meant together, beside the chosen one
+    pub picked: Vec<String>,
+    /// a name that is being written: the new one
+    pub typing: Option<String>,
+    /// the letters just typed, to find a name
+    sought: (String, Instant),
     before: Vec<PathBuf>,
     after: Vec<PathBuf>,
     pub places: Vec<Place>,
     /// so many stand side by side; told by the one that draws them
     pub across: Cell<usize>,
+}
+
+/// More than anybody looks through.
+const MOST: usize = 20_000;
+enum News {
+    Places(Vec<Place>),
+    /// the names, in their order
+    Names(Option<SystemTime>, Result<Vec<Entry>, String>),
+    /// from this one on: size, when it was changed, and whether it can be run
+    More(usize, Vec<(u64, i64, bool)>),
+}
+/// Names first, for they come at once; then what the disk has to be asked for one by one.
+fn look(dir: &Path, hidden: bool, seen: Option<SystemTime>, only_new: bool, say: impl Fn(News) -> bool) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let now = fs::metadata(dir).and_then(|m| m.modified()).ok();
+    if only_new && now == seen {
+        return;
+    }
+    let r = match fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(e) => {
+            let t = match e.kind() {
+                io::ErrorKind::NotFound => "Nothing here".into(),
+                io::ErrorKind::PermissionDenied => "This folder may not be read".into(),
+                _ => e.to_string(),
+            };
+            say(News::Names(now, Err(t)));
+            return;
+        }
+    };
+    let mut all = vec![];
+    for e in r.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') && !hidden {
+            continue;
+        }
+        let dir = match e.file_type() {
+            Ok(t) if t.is_symlink() => e.path().is_dir(),
+            Ok(t) => t.is_dir(),
+            Err(_) => false,
+        };
+        all.push(Entry { icon: kind(&name, dir, false), name, dir, size: 0, when: 0 });
+        if all.len() == MOST {
+            break;
+        }
+    }
+    all.sort_by_cached_key(|e| (!e.dir, order(&e.name)));
+    let names: Vec<PathBuf> = all.iter().map(|e| dir.join(&e.name)).collect();
+    if !say(News::Names(now, Ok(all))) {
+        return;
+    }
+    for (k, part) in names.chunks(400).enumerate() {
+        let of = |p: &PathBuf| fs::metadata(p).map_or((0, 0, false), |m| (m.len(), m.mtime(), m.permissions().mode() & 0o111 != 0));
+        if !say(News::More(k * 400, part.iter().map(of).collect())) {
+            return;
+        }
+    }
 }
 
 pub fn home() -> PathBuf {
@@ -56,7 +127,8 @@ fn kind(name: &str, dir: bool, runs: bool) -> &'static str {
     match end.as_str() {
         _ if dir => "files",
         "html" | "htm" | "url" | "pdf" => "web",
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => "picture",
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" => "picture",
+        "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "mpg" | "mpeg" => "film",
         "mp3" | "ogg" | "flac" | "wav" | "m4a" => "music",
         "md" | "txt" | "org" | "log" => "notes",
         _ if runs => "shell",
@@ -65,7 +137,7 @@ fn kind(name: &str, dir: bool, runs: bool) -> &'static str {
 }
 
 /// So that 2 comes before 10.
-fn order(name: &str) -> String {
+pub fn order(name: &str) -> String {
     let (mut out, mut n) = (String::new(), String::new());
     for c in name.to_lowercase().chars().chain(['\0']) {
         if c.is_ascii_digit() {
@@ -111,6 +183,7 @@ pub fn sort(e: &Entry) -> &'static str {
         "web" => "Page",
         "picture" => "Picture",
         "music" => "Music",
+        "film" => "Film",
         "notes" => "Text",
         "shell" => "Program",
         _ => "File",
@@ -120,44 +193,93 @@ pub fn sort(e: &Entry) -> &'static str {
 impl Files {
     pub fn new(dir: PathBuf) -> Files {
         let mut f = Files {
-            dir, all: vec![], at: 0, first: 0, hidden: false, trouble: None, seen: None, before: vec![], after: vec![], places: places(), across: Cell::new(1),
+            dir, all: vec![], at: 0, first: 0, hidden: false, trouble: None, seen: None, news: None, want: None, since: Instant::now(), busy: false,
+            picked: vec![], typing: None, sought: (String::new(), Instant::now()), before: vec![], after: vec![], places: vec![], across: Cell::new(1),
         };
-        f.read();
+        f.start(false);
         f
     }
-    pub fn read(&mut self) {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let now = self.all.get(self.at).map(|e| e.name.clone());
-        self.seen = fs::metadata(&self.dir).and_then(|m| m.modified()).ok();
-        self.all.clear();
-        self.trouble = None;
-        match fs::read_dir(&self.dir) {
-            Err(e) => self.trouble = Some(if e.kind() == io::ErrorKind::NotFound { "Nothing here".into() } else { e.to_string() }),
-            Ok(r) => {
-                for e in r.flatten().take(5000) {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    if name.starts_with('.') && !self.hidden {
-                        continue;
-                    }
-                    let m = fs::metadata(e.path()).ok();
-                    let dir = m.as_ref().is_some_and(|m| m.is_dir());
-                    let runs = m.as_ref().is_some_and(|m| m.permissions().mode() & 0o111 != 0);
-                    let (size, when) = m.map_or((0, 0), |m| (m.len(), m.mtime()));
-                    self.all.push(Entry { icon: kind(&name, dir, runs), name, dir, size, when });
+    fn start(&mut self, only_new: bool) {
+        let (tx, rx) = sync_channel(64);
+        let (dir, hidden, seen, place) = (self.dir.clone(), self.hidden, self.seen, self.places.is_empty());
+        self.news = Some(rx);
+        std::thread::spawn(move || {
+            look(&dir, hidden, seen, only_new, |n| tx.send(n).is_ok());
+            if place {
+                let _ = tx.send(News::Places(places()));
+            }
+        });
+        if !only_new {
+            self.busy = true;
+            // most folders are there before anybody could see that they were not
+            let end = Instant::now() + Duration::from_millis(25);
+            while let Some(wait) = end.checked_duration_since(Instant::now()).filter(|_| self.news.is_some()) {
+                match self.news.as_ref().map(|n| n.recv_timeout(wait)) {
+                    Some(Ok(n)) => self.take(n),
+                    Some(Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) => self.news = None,
+                    _ => break,
                 }
             }
         }
-        self.all.sort_by_cached_key(|e| (!e.dir, order(&e.name)));
-        self.at = now.and_then(|n| self.all.iter().position(|e| e.name == n)).unwrap_or(self.at.min(self.all.len().saturating_sub(1)));
     }
-    /// Reads again if something has changed.
-    pub fn refresh(&mut self) -> bool {
-        let now = fs::metadata(&self.dir).and_then(|m| m.modified()).ok();
-        let new = now != self.seen;
-        if new {
-            self.read();
+    fn take(&mut self, n: News) {
+        match n {
+            News::Places(p) => self.places = p,
+            News::Names(seen, r) => {
+                let now = self.want.take().or_else(|| self.all.get(self.at).map(|e| e.name.clone()));
+                (self.seen, self.busy, self.trouble) = (seen, false, None);
+                let old = std::mem::take(&mut self.all);
+                match r {
+                    Ok(mut all) => {
+                        // what is known already stays, so that nothing flickers
+                        if !old.is_empty() {
+                            let known: std::collections::HashMap<&str, &Entry> = old.iter().map(|e| (e.name.as_str(), e)).collect();
+                            for e in &mut all {
+                                if let Some(o) = known.get(e.name.as_str()).filter(|o| o.dir == e.dir) {
+                                    (e.size, e.when, e.icon) = (o.size, o.when, o.icon);
+                                }
+                            }
+                        }
+                        self.all = all;
+                    }
+                    Err(t) => self.trouble = Some(t),
+                }
+                self.picked.retain(|p| self.all.iter().any(|e| e.name == *p));
+                self.at = now.and_then(|n| self.all.iter().position(|e| e.name == n)).unwrap_or(self.at.min(self.all.len().saturating_sub(1)));
+            }
+            News::More(from, v) => {
+                for (e, (size, when, runs)) in self.all.iter_mut().skip(from).zip(v) {
+                    (e.size, e.when, e.icon) = (size, when, kind(&e.name, e.dir, runs));
+                }
+            }
+        }
+    }
+    /// What has come in the meantime. Is there something new to see?
+    pub fn poll(&mut self) -> bool {
+        let mut new = false;
+        while let Some(r) = self.news.as_ref().map(|n| n.try_recv()) {
+            match r {
+                Ok(n) => {
+                    self.take(n);
+                    new = true;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => (self.news, self.busy) = (None, false),
+            }
         }
         new
+    }
+    pub fn waits(&self) -> bool {
+        self.news.is_some()
+    }
+    pub fn read(&mut self) {
+        self.start(false);
+    }
+    /// Reads again if something has changed.
+    pub fn refresh(&mut self) {
+        if self.news.is_none() {
+            self.start(true);
+        }
     }
     pub fn name(&self) -> String {
         if self.dir == trash() {
@@ -192,8 +314,75 @@ impl Files {
             self.choose(r.iter().next().map(|n| n.to_string_lossy().to_string()));
         }
     }
-    fn choose(&mut self, name: Option<String>) {
-        self.at = self.all.iter().position(|e| Some(&e.name) == name.as_ref()).unwrap_or(0);
+    pub fn choose(&mut self, name: Option<String>) {
+        match self.all.iter().position(|e| Some(&e.name) == name.as_ref()) {
+            Some(i) => self.at = i,
+            None => (self.at, self.want) = (0, name.filter(|_| self.news.is_some())),
+        }
+    }
+    /// Goes to the name that begins with what is typed; the same letter again goes to the next one.
+    pub fn seek(&mut self, c: char) {
+        let c = c.to_lowercase().next().unwrap_or(c);
+        if self.sought.1.elapsed().as_millis() > 900 {
+            self.sought.0.clear();
+        }
+        self.sought.1 = Instant::now();
+        let again = self.sought.0.chars().all(|o| o == c);
+        self.sought.0.push(c);
+        let (t, from) = if again { (c.to_string(), 1) } else { (self.sought.0.clone(), 0) };
+        let n = self.all.len();
+        let is = |k: &usize| self.all[*k].name.to_lowercase().starts_with(&t);
+        self.at = (from..from + n).map(|k| (self.at + k) % n).find(is).unwrap_or(self.at);
+        self.picked.clear();
+    }
+    /// What is meant: all that are picked, or else the chosen one.
+    pub fn meant(&self) -> Vec<PathBuf> {
+        if self.picked.is_empty() {
+            return self.path().into_iter().collect();
+        }
+        self.picked.iter().map(|n| self.dir.join(n)).collect()
+    }
+    pub fn pick(&mut self, i: usize) {
+        let Some(n) = self.all.get(i).map(|e| e.name.clone()) else { return };
+        // the one that was chosen before belongs to them
+        if self.picked.is_empty() && i != self.at {
+            self.picked.extend(self.all.get(self.at).map(|e| e.name.clone()));
+        }
+        match self.picked.iter().position(|p| *p == n) {
+            Some(k) => _ = self.picked.remove(k),
+            None => self.picked.push(n),
+        }
+        self.at = i;
+    }
+    /// The chosen one gets the name that was written.
+    pub fn rename(&mut self) -> Result<(), String> {
+        let (Some(t), Some(old)) = (self.typing.take(), self.path()) else { return Ok(()) };
+        let t = t.trim().to_string();
+        if t.is_empty() || Some(t.as_str()) == old.file_name().and_then(|n| n.to_str()) {
+            return Ok(());
+        }
+        if t.contains('/') || t == "." || t == ".." {
+            return Err("A name has no / in it".into());
+        }
+        let new = self.dir.join(&t);
+        // only the size of its letters: some disks take that for the same name
+        let same = new.to_string_lossy().to_lowercase() == old.to_string_lossy().to_lowercase();
+        if !same && fs::symlink_metadata(&new).is_ok() {
+            return Err(format!("{t} is there already"));
+        }
+        fs::rename(&old, &new).map_err(|e| e.to_string())?;
+        self.want = Some(t);
+        self.read();
+        Ok(())
+    }
+    pub fn new_folder(&mut self) -> Result<(), String> {
+        let new = free(&self.dir, "New folder");
+        fs::create_dir(&new).map_err(|e| e.to_string())?;
+        let name = new.file_name().unwrap_or_default().to_string_lossy().to_string();
+        self.picked.clear();
+        (self.want, self.typing) = (Some(name.clone()), Some(name));
+        self.read();
+        Ok(())
     }
     /// The folders this one lies in, from the outermost, and how each is called.
     pub fn crumbs(&self) -> Vec<(String, PathBuf)> {
@@ -211,7 +400,9 @@ impl Files {
         all
     }
     fn show(&mut self, to: PathBuf) {
-        (self.at, self.first) = (0, 0);
+        (self.at, self.first, self.seen, self.want, self.typing) = (0, 0, None, None, None);
+        self.since = Instant::now();
+        self.picked.clear();
         self.all.clear();
         self.dir = to;
         self.read();
@@ -225,33 +416,14 @@ impl Files {
     }
 
     pub fn throw(&mut self) -> Result<String, String> {
-        let p = self.path().ok_or("Nothing is chosen")?;
-        if self.dir.starts_with(bin()) {
-            return Err("It is in the trash already".into());
+        let all = self.meant();
+        if all.is_empty() {
+            return Err("Nothing is chosen".into());
         }
-        let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-        let to = trash();
-        let say = |e: io::Error| match e.kind() {
-            io::ErrorKind::CrossesDevices => "It is on another disk, and stays".to_string(),
-            _ => e.to_string(),
-        };
-        fs::create_dir_all(&to).map_err(say)?;
-        let new = (1..).map(|i| if i == 1 { name.clone() } else { format!("{name} {i}") });
-        let new = new.into_iter().find(|n| fs::symlink_metadata(to.join(n)).is_err()).unwrap_or_default();
-        fs::rename(&p, to.join(&new)).map_err(say)?;
-        if !cfg!(target_os = "macos") {
-            // where it was, as every desktop on Linux writes it down
-            let info = bin().join("info");
-            let _ = fs::create_dir_all(&info);
-            let path: String = p
-                .to_string_lossy()
-                .bytes()
-                .map(|b| if b.is_ascii_alphanumeric() || b"/._-~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
-                .collect();
-            let _ = fs::write(info.join(format!("{new}.trashinfo")), format!("[Trash Info]\nPath={path}\nDeletionDate={}\n", crate::machine::stamp()));
-        }
+        let r = all.iter().try_fold(String::new(), |_, p| bin_it(p));
+        self.picked.clear();
         self.read();
-        Ok(format!("{name} is in the trash"))
+        r.map(|name| if all.len() > 1 { format!("{} things are in the trash", all.len()) } else { format!("{name} is in the trash") })
     }
     /// From the trash to where it was.
     pub fn back(&mut self) -> Result<String, String> {
@@ -281,6 +453,104 @@ impl Files {
     }
 }
 
+/// Into the trash; says what it was called.
+pub fn bin_it(p: &Path) -> Result<String, String> {
+    if p.starts_with(bin()) {
+        return Err("It is in the trash already".into());
+    }
+    if p == home() || p.parent().is_none() {
+        return Err("This stays where it is".into());
+    }
+    let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let to = trash();
+    let say = |e: io::Error| match e.kind() {
+        io::ErrorKind::CrossesDevices => "It is on another disk, and stays".to_string(),
+        _ => e.to_string(),
+    };
+    fs::create_dir_all(&to).map_err(say)?;
+    let new = free(&to, &name);
+    fs::rename(p, &new).map_err(say)?;
+    if !cfg!(target_os = "macos") {
+        // where it was, as every desktop on Linux writes it down
+        let new = new.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let info = bin().join("info");
+        let _ = fs::create_dir_all(&info);
+        let path: String = p
+            .to_string_lossy()
+            .bytes()
+            .map(|b| if b.is_ascii_alphanumeric() || b"/._-~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+            .collect();
+        let _ = fs::write(info.join(format!("{new}.trashinfo")), format!("[Trash Info]\nPath={path}\nDeletionDate={}\n", crate::machine::stamp()));
+    }
+    Ok(name)
+}
+
+/// A name nothing has yet: "a.txt", else "a 2.txt". Nothing is ever written over.
+fn free(dir: &Path, name: &str) -> PathBuf {
+    let (a, b) = match name.rsplit_once('.') {
+        Some((a, b)) if !a.is_empty() => (a.to_string(), format!(".{b}")),
+        _ => (name.to_string(), String::new()),
+    };
+    let all = (1..).map(|i| dir.join(if i == 1 { name.to_string() } else { format!("{a} {i}{b}") }));
+    all.into_iter().find(|p| fs::symlink_metadata(p).is_err()).unwrap_or_default()
+}
+fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    let t = fs::symlink_metadata(from)?.file_type();
+    if t.is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(from)?, to)
+    } else if t.is_dir() {
+        fs::create_dir(to)?;
+        for e in fs::read_dir(from)? {
+            let e = e?;
+            copy(&e.path(), &to.join(e.file_name()))?;
+        }
+        fs::set_permissions(to, fs::metadata(from)?.permissions())
+    } else if t.is_file() {
+        fs::copy(from, to).map(|_| ())
+    } else {
+        Ok(()) // pipes and the like stay
+    }
+}
+/// Puts things into a folder, as copies or themselves. Says what became of it, and how the last one is called there.
+pub fn bring(all: &[PathBuf], to: &Path, moves: bool) -> Result<(String, String), String> {
+    let (mut last, mut n, mut stayed) = (String::new(), 0, false);
+    for p in all {
+        let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let real = |p: &Path| p.canonicalize().unwrap_or(p.into());
+        if p.is_dir() && !p.is_symlink() && real(to).starts_with(real(p)) {
+            return Err(format!("{name} cannot go into itself"));
+        }
+        if moves && p.parent().is_some_and(|d| real(d) == real(to)) {
+            continue; // it is there
+        }
+        let new = free(to, &name);
+        let wrong = |e: io::Error| match e.kind() {
+            io::ErrorKind::PermissionDenied => format!("{name}: that is not allowed here"),
+            io::ErrorKind::NotFound => format!("{name} is not there any more"),
+            _ => format!("{name}: {e}"),
+        };
+        let cross = moves && match fs::rename(p, &new) {
+            Ok(()) => false,
+            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => true,
+            Err(e) => return Err(wrong(e)),
+        };
+        if cross || !moves {
+            copy(p, &new).map_err(wrong)?;
+        }
+        stayed |= cross;
+        last = new.file_name().unwrap_or_default().to_string_lossy().to_string();
+        n += 1;
+    }
+    let what = if n == 1 { last.clone() } else { format!("{n} things") };
+    let said = match (n, stayed, moves) {
+        (0, ..) => "It is there already".into(),
+        (_, true, _) => format!("{what}: copied, as it is another disk; the old one stays"),
+        (_, _, true) => format!("{what} moved"),
+        _ => format!("{what} copied"),
+    };
+    Ok((said, last))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,7 +572,27 @@ mod tests {
         f.up();
         assert!(f.can(true) && !f.can(false));
         assert_eq!(f.crumbs().last().unwrap().1, top);
-        for d in ["a/b", "a", "0", ""] {
+        // copies, and names that are taken
+        fs::write(top.join("x.txt"), "1").unwrap();
+        let x = vec![top.join("x.txt")];
+        assert_eq!(bring(&x, &top, false).unwrap().1, "x 2.txt");
+        assert_eq!(bring(&x, &top.join("a"), true).unwrap().0, "x.txt moved");
+        assert!(!top.join("x.txt").exists() && bring(&[top.join("a")], &top.join("a/b"), true).is_err());
+        assert_eq!(bring(&[top.join("a")], &top.join("0"), false).unwrap().0, "a copied");
+        assert!(top.join("0/a/b").is_dir() && top.join("0/a/x.txt").is_file() && top.join("a/x.txt").is_file());
+        f.go(top.clone());
+        f.choose(Some("x 2.txt".into()));
+        f.typing = Some("a".into());
+        assert!(f.rename().is_err());
+        f.typing = Some("y.txt".into());
+        f.rename().unwrap();
+        assert!(top.join("y.txt").exists());
+        f.new_folder().unwrap();
+        assert_eq!(f.path().unwrap(), top.join("New folder"));
+        for t in ["y.txt", "a/x.txt", "0/a/x.txt"] {
+            fs::remove_file(top.join(t)).unwrap();
+        }
+        for d in ["New folder", "0/a/b", "0/a", "a/b", "a", "0", ""] {
             fs::remove_dir(top.join(d)).unwrap();
         }
         assert!(order("letter 2") < order("Letter 10") && order("a") < order("b1"));

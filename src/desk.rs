@@ -4,6 +4,7 @@
 //! follows the hand exactly, the letters inside go along in steps of a character. Let go, it slides onto the grid.
 
 use crate::{
+    apps::{self, App, Book, Calendar, Diary, Notes, Reminders, Say},
     canvas::Canvas,
     config::Store,
     files::{self, Files},
@@ -14,10 +15,12 @@ use crate::{
     server::Msg,
     settings::{self, Kind},
     shell::{Shell, Wish},
+    sky::{Above, Weather},
     theme::{self, Palette},
+    viewer::{self, Film, Picture},
     web::{self, Browser, Ev, Page},
 };
-use std::{path::PathBuf, sync::mpsc::SyncSender, time::Instant};
+use std::{path::PathBuf, sync::mpsc::SyncSender, sync::Arc, time::Instant};
 
 pub enum Inside {
     Shell(Box<Shell>),
@@ -29,6 +32,7 @@ pub enum Inside {
     Machine,
     Web(Box<Page>),
     Files(Box<Files>),
+    App(Box<dyn App>),
 }
 type Place = (i32, i32, i32, i32);
 pub struct Win {
@@ -47,13 +51,16 @@ pub struct Win {
     pub before: Option<(i32, i32, i32, i32)>, // its place before it was made large
     /// Where it was before the screen got too small for it, and where it had to go.
     pub squeezed: Option<(Place, Place)>,
+    /// since when it is seen as it is
+    pub since: Instant,
 }
 impl Win {
     pub fn place(&self) -> (i32, i32, i32, i32) {
         (self.x, self.y, self.w, self.h)
     }
     fn least(&self, g: &Geo) -> (i32, i32) {
-        match self.inside {
+        match &self.inside {
+            Inside::App(a) => g.cells(a.least().0, a.least().1),
             Inside::Shell(_) => (24, 7),
             Inside::Settings { .. } => g.cells(306, 130),
             Inside::Machine => g.cells(150, 100),
@@ -90,6 +97,10 @@ pub enum Act {
     /// a folder this one lies in
     Crumb(u64, usize),
     Control(usize),
+    /// a place in one of the small programs, which knows itself what it is
+    App(u64, usize),
+    /// what lies on the desktop
+    Widget(usize),
     Center,
     /// the dock beside its icons
     Tray,
@@ -114,6 +125,8 @@ pub enum Do {
     Shift(String, i32),
     /// out of the dock
     Off(String),
+    /// with what is chosen in the folder in front
+    File(&'static str),
 }
 pub struct Item {
     pub name: String,
@@ -131,6 +144,8 @@ pub enum Mode {
     Control { at: usize },
     /// what can be done with an icon of the dock
     Icon { n: usize, at: usize },
+    /// what can be done in a folder: with what is chosen there, or with the folder; where it was clicked
+    File { row: bool, at: usize, place: (i32, i32) },
 }
 impl Mode {
     /// what opens over everything else; 0: nothing
@@ -140,6 +155,7 @@ impl Mode {
             Mode::Search { .. } => 2,
             Mode::Control { .. } => 3,
             Mode::Icon { .. } => 4,
+            Mode::File { .. } => 5,
             _ => 0,
         }
     }
@@ -162,10 +178,16 @@ enum Held {
     Shell(u64),
     /// an icon of the dock: let go it opens, held longer it says what else it can do
     Icon(usize, Instant),
+    /// things out of a folder: from which window, where they were taken, whether they are on their way
+    File(u64, (i32, i32), bool),
     Other,
 }
 
 const SHARP: u128 = 200;
+/// One step of the small films, in ms.
+const STEP: u128 = 90;
+/// So long, at most, is a thing on its way to its place inside a window.
+const SCENE: f32 = 900.;
 
 pub struct Desk {
     pub store: Store,
@@ -202,6 +224,18 @@ pub struct Desk {
     pub written: bool,
     blink: Every,
     pub machine: Machine,
+    pub book: Book,
+    pub sky: Above,
+    /// what was copied in a folder, and whether it goes away there
+    pub clip: Option<(Vec<PathBuf>, bool)>,
+    /// the wallpaper with the widgets on it, and what a click on them does
+    pub under: Option<(Canvas, Vec<(motion::R, Act)>)>,
+    pub widgets_since: Instant,
+    /// a reminder rings
+    pub ring: Option<Instant>,
+    over_since: Instant,
+    step: Every,
+    looped: bool,
     browser: Option<Browser>,
     soft: Option<Instant>, // since when pages change so fast that half as fine will do
     painted: Instant,
@@ -265,6 +299,15 @@ impl Desk {
             written: false,
             blink: Every::new(70),
             machine: Machine::default(),
+            book: Book::new(std::cell::RefCell::new(Diary::open(apps::home().join("diary.json")))),
+            sky: Above::default(),
+            clip: None,
+            under: None,
+            widgets_since: Instant::now(),
+            ring: None,
+            over_since: Instant::now(),
+            step: Every::new(STEP),
+            looped: false,
             browser: None,
             soft: None,
             painted: Instant::now(),
@@ -288,6 +331,8 @@ impl Desk {
             tap: (Instant::now(), (0, 0), 1),
         };
         d.configured();
+        let t = d.book.borrow_mut().trouble.take();
+        t.into_iter().for_each(|t| d.tell(t));
         d
     }
 
@@ -296,7 +341,8 @@ impl Desk {
         let first = self.wins.is_empty();
         (self.geo, self.fine, self.cell) = (geo, fine, cell);
         self.canvas = geo.canvas();
-        self.paper = None;
+        (self.paper, self.under) = (None, None);
+        self.widgets_since = Instant::now();
         self.dirty = true;
         self.held = None;
         for i in 0..self.wins.len() {
@@ -370,7 +416,7 @@ impl Desk {
         self.pal = theme::palette(c.paper(), c.pair());
         self.colors = theme::shell(&c.shell.colors, c.paper(), &self.pal);
         self.pal[theme::TERM as usize] = self.colors.bg;
-        self.paper = None;
+        (self.paper, self.under) = (None, None);
         self.dirty = true;
         let s = c.shell.clone();
         for w in &mut self.wins {
@@ -382,6 +428,22 @@ impl Desk {
             self.tell(t);
         }
         self.settle();
+        self.look_up();
+    }
+    /// The weather, if somebody wants to see it.
+    fn look_up(&mut self) {
+        let c = &self.store.config.widgets;
+        let seen = c.show && c.weather || self.wins.iter().any(|w| w.icon == "partly");
+        if seen || c.place.is_empty() {
+            let tx = self.tx.clone();
+            if self.sky.borrow_mut().look(&c.place, &c.unit, move |r| _ = tx.send(Msg::Sky(r))) {
+                (self.under, self.dirty) = (None, true);
+            }
+        }
+    }
+    pub fn heard_sky(&mut self, r: Result<crate::sky::Report, String>) {
+        self.sky.borrow_mut().heard(r);
+        (self.under, self.dirty) = (None, true);
     }
     /// With tiles, every window finds its place again.
     fn settle(&mut self) {
@@ -419,7 +481,82 @@ impl Desk {
     }
     pub fn tell(&mut self, t: impl Into<String>) {
         self.note = Some((t.into(), Instant::now()));
+        self.ring = None;
         self.dirty = true;
+    }
+    /// A reminder: it rings, shakes, and its icon hops.
+    fn alarm(&mut self, t: String) {
+        self.tell(t);
+        self.ring = Some(Instant::now());
+        self.say.push(7);
+        if self.lively() {
+            self.hops.push(("reminders".into(), Instant::now()));
+        }
+    }
+    /// Which step of a film it is, for what the pointer is on, as long as somebody is there.
+    pub fn film(&self, a: &Act) -> Option<i32> {
+        let free = matches!(self.held, None | Some(Held::File(..))) && matches!(self.mode, Mode::Plain | Mode::Search { .. });
+        let on = self.over.as_ref() == Some(a) && self.lively() && free && self.hand.elapsed().as_secs() < 4;
+        on.then(|| (self.over_since.elapsed().as_millis() / STEP) as i32)
+    }
+    /// The same for a window that moves by itself: only the one in front, and not for ever.
+    pub fn plays(&self, id: u64) -> Option<i32> {
+        let w = self.front().map(|i| &self.wins[i]).filter(|w| w.id == id)?;
+        let on = match &w.inside {
+            Inside::App(a) => a.loops(),
+            Inside::Machine => true,
+            Inside::Files(f) => f.all.is_empty() && !f.busy && f.trouble.is_none(),
+            _ => false,
+        };
+        let near = self.hand.elapsed().as_secs() < 6 || w.since.elapsed().as_secs() < 6;
+        (on && near && self.lively() && matches!(self.mode, Mode::Plain)).then(|| (self.begun.elapsed().as_millis() / STEP) as i32)
+    }
+    fn looping(&self) -> bool {
+        let over = self.over.as_ref().is_some_and(|a| match a {
+            Act::Row(id, _) => self.index(*id).is_some_and(|i| matches!(self.wins[i].inside, Inside::Files(_))),
+            Act::Dock(_) | Act::Widget(_) | Act::Found(_) | Act::Bar(0) => true,
+            _ => false,
+        } && self.film(a).is_some());
+        over || self.ring.is_some() && self.note.is_some() && self.lively() || self.front().is_some_and(|i| self.plays(self.wins[i].id).is_some())
+    }
+    /// Something in a window, or on the desktop, is still on its way to its place.
+    fn scenes(&self) -> bool {
+        let young = |t: Instant| motion::part(t, SCENE) < 1.;
+        self.lively()
+            && (young(self.widgets_since)
+                || self.here().iter().any(|i| match &self.wins[*i].inside {
+                    Inside::App(a) => a.since().is_some_and(young),
+                    Inside::Files(f) => young(f.since),
+                    Inside::Machine | Inside::Settings { .. } => young(self.wins[*i].since),
+                    _ => false,
+                }))
+    }
+    /// Pictures that were being read, and films.
+    pub fn woken(&mut self) {
+        for w in &mut self.wins {
+            if let Inside::App(a) = &mut w.inside {
+                if a.tick() {
+                    self.dirty |= !w.hidden && w.space == self.space;
+                    if a.plays() {
+                        self.soft = Some(Instant::now());
+                    }
+                }
+            }
+        }
+    }
+    fn said(&mut self, i: usize, r: apps::Reply) {
+        (self.under, self.dirty) = (None, true);
+        if let Inside::App(a) = &self.wins[i].inside {
+            // pictures are called what they are
+            if let Some(n) = a.name().filter(|_| self.wins[i].icon == "picture") {
+                self.wins[i].name = n;
+            }
+        }
+        match r {
+            Some(Say::Tell(t)) if !t.is_empty() => self.tell(t),
+            Some(Say::Set(k, v)) => self.set(k, v.into()),
+            _ => {}
+        }
     }
 
     pub fn tick(&mut self) {
@@ -431,18 +568,31 @@ impl Desk {
                 .wins
                 .iter()
                 .any(|w| matches!(w.inside, Inside::Machine) && !w.hidden && w.space == self.space);
+            if seen {
+                self.machine.ask();
+            }
             self.dirty |= seen
+                || self.store.config.widgets.show && self.store.config.widgets.machine
                 || c.temperature && old.heat != self.machine.heat
                 || c.load
                     && old.load.map(|v| (v * 100.) as i32)
                         != self.machine.load.map(|v| (v * 100.) as i32);
             for w in &mut self.wins {
                 if let Inside::Files(f) = &mut w.inside {
-                    self.dirty |= f.refresh();
+                    f.refresh();
                 }
             }
             if self.store.refresh() {
                 self.configured();
+            }
+            self.under = None;
+            let due = self.book.borrow_mut().due();
+            due.into_iter().for_each(|t| self.alarm(t));
+            self.look_up();
+        }
+        for w in &mut self.wins {
+            if let Inside::App(a) = &mut w.inside {
+                self.dirty |= a.tick();
             }
         }
         let now = crate::machine::clock(&self.store.config.bar.clock);
@@ -453,11 +603,11 @@ impl Desk {
         if self
             .note
             .as_ref()
-            .is_some_and(|n| n.1.elapsed().as_secs() >= 4)
+            .is_some_and(|n| n.1.elapsed().as_secs() >= if self.ring.is_some() { 9 } else { 4 })
         {
             let at = self.note_at.take();
             self.fade(at, 14, 0);
-            self.note = None;
+            (self.note, self.ring) = (None, None);
             self.dirty = true;
         }
     }
@@ -584,6 +734,21 @@ impl Desk {
             return;
         }
         let (icon, path) = (e.icon, p.to_string_lossy().to_string());
+        let tx = self.tx.clone();
+        let wake: viewer::Wake = Arc::new(move || _ = tx.send(Msg::Wake));
+        let (_, _, aw, ah) = self.area();
+        let size = (aw * 7 / 10, ah * 17 / 20);
+        let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+        if !self.geo.pixels && matches!(icon, "picture" | "film") {
+            return self.tell("This terminal cannot show pictures");
+        }
+        if viewer::is_picture(&p) {
+            return self.add(&name, "picture", size, |_, _, _| Ok(Inside::App(Box::new(Picture::new(&p, wake)))));
+        }
+        if viewer::is_film(&p) {
+            let Some(with) = viewer::player() else { return self.tell("For films, ffmpeg has to be there") };
+            return self.add(&name, "film", size, |_, _, _| Ok(Inside::App(Box::new(Film::new(&p, with, wake)))));
+        }
         let shown = matches!(icon, "web" | "picture") && self.geo.pixels && web::program(&self.store.config.web).is_some();
         if shown {
             let url: String = path
@@ -595,14 +760,240 @@ impl Desk {
         if matches!(icon, "picture" | "music") {
             return self.tell("There is nothing here that opens it");
         }
+        self.edit(&p);
+    }
+    /// What can be done with what is chosen in the folder in front, or in the folder itself.
+    pub fn file_menu(&self, row: bool) -> Vec<Item> {
+        let Some(Inside::Files(f)) = self.front().map(|i| &self.wins[i].inside) else { return vec![] };
+        let mut v = vec![];
+        let mut add = |name: &str, line: &str, what: &'static str| v.push(Item { name: name.into(), line: line.into(), icon: String::new(), what: Do::File(what) });
+        let many = f.picked.len() > 1;
+        let paste = self.clip.as_ref().map(|c| match (c.0.len(), c.0[0].file_name()) {
+            (1, Some(n)) => n.to_string_lossy().chars().take(18).collect::<String>(),
+            (n, _) => format!("{n} things"),
+        });
+        if f.dir == files::trash() {
+            if row {
+                add("Put back", "Enter", "open");
+                add("Copy", "Ctrl+C", "copy");
+            } else {
+                add("Show hidden", ".", "hidden");
+            }
+            return v;
+        }
+        let Some(e) = f.all.get(f.at).filter(|_| row) else {
+            add("New folder", "Ctrl+N", "new");
+            if let Some(p) = paste {
+                add(&format!("Paste {p}"), "Ctrl+V", "paste");
+            }
+            add("Choose all", "Ctrl+A", "all");
+            add(if f.hidden { "Hide hidden" } else { "Show hidden" }, ".", "hidden");
+            add(if self.store.config.folders.view == "list" { "As icons" } else { "As a list" }, "Tab", "view");
+            return v;
+        };
+        if !many {
+            add("Open", "Enter", "open");
+            if !e.dir {
+                add("Open in the editor", "", "edit");
+            }
+        }
+        add(&if many { format!("Copy {} things", f.picked.len()) } else { "Copy".into() }, "Ctrl+C", "copy");
+        add("Cut, to move it", "Ctrl+X", "cut");
+        if let Some(p) = paste {
+            add(&format!("Paste {p}"), "Ctrl+V", "paste");
+        }
+        add("Copy beside it", "Ctrl+D", "twice");
+        if !many {
+            add("Rename", "F2", "rename");
+        }
+        add("Copy the path", "", "path");
+        add("To the trash", "Delete", "throw");
+        v
+    }
+    fn file_do(&mut self, what: &str) {
+        let Some(i) = self.front() else { return };
+        self.dirty = true;
+        let Inside::Files(f) = &mut self.wins[i].inside else { return };
+        let (meant, dir) = (f.meant(), f.dir.clone());
+        match what {
+            "open" => self.open_entry(i),
+            "edit" => {
+                if let Some(p) = meant.first() {
+                    self.edit(&p.clone());
+                }
+            }
+            "copy" | "cut" if !meant.is_empty() => {
+                let n = meant.len();
+                let t = if n == 1 { meant[0].file_name().unwrap_or_default().to_string_lossy().to_string() } else { format!("{n} things") };
+                self.clip = Some((meant, what == "cut"));
+                self.tell(format!("{t}: go to a folder, then paste"));
+            }
+            "paste" => match self.clip.clone() {
+                Some((all, cut)) => {
+                    if cut {
+                        self.clip = None;
+                    }
+                    self.bring(all, dir, cut);
+                }
+                None => self.tell("Nothing was copied yet"),
+            },
+            "twice" => self.bring(meant, dir, false),
+            "rename" => f.typing = f.all.get(f.at).map(|e| e.name.clone()),
+            "new" => {
+                if let Err(e) = f.new_folder() {
+                    self.tell(e);
+                }
+            }
+            "all" => f.picked = f.all.iter().map(|e| e.name.clone()).collect(),
+            "path" => {
+                let t: Vec<String> = meant.iter().map(|p| p.to_string_lossy().to_string()).collect();
+                self.copy(&t.join("\n"));
+                self.tell("Copied");
+            }
+            "throw" => {
+                let t = f.throw();
+                self.thrown(t);
+            }
+            "hidden" => {
+                f.hidden = !f.hidden;
+                f.read();
+            }
+            "view" => {
+                let list = self.store.config.folders.view == "list";
+                self.set("folders.view", if list { "icons" } else { "list" }.into());
+            }
+            _ => {}
+        }
+    }
+    fn thrown(&mut self, t: Result<String, String>) {
+        if t.is_ok() && self.lively() {
+            self.hops.push(("trash".into(), Instant::now()));
+        }
+        self.tell(t.unwrap_or_else(|e| e));
+    }
+    /// Copying may take its time: that is done beside.
+    fn bring(&mut self, all: Vec<PathBuf>, to: PathBuf, moves: bool) {
+        if all.is_empty() {
+            return;
+        }
+        if to == files::trash() {
+            let t = all.iter().try_fold(String::new(), |_, p| files::bin_it(p));
+            self.thrown(t.map(|_| "In the trash".into()));
+            return self.done(Ok(Default::default()), to);
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = files::bring(&all, &to, moves);
+            let _ = tx.send(Msg::Done(r, to));
+        });
+    }
+    pub fn done(&mut self, r: Result<(String, String), String>, at: PathBuf) {
+        self.dirty = true;
+        let name = r.as_ref().ok().map(|r| r.1.clone()).filter(|n| !n.is_empty());
+        for w in &mut self.wins {
+            if let Inside::Files(f) = &mut w.inside {
+                f.read();
+                if f.dir == at && name.is_some() {
+                    f.picked.clear();
+                    f.choose(name.clone());
+                }
+            }
+        }
+        match r {
+            Ok((t, _)) if !t.is_empty() => self.tell(t),
+            Err(t) => self.tell(t),
+            _ => {}
+        }
+    }
+    /// What is being carried: a picture of it, and how many.
+    pub fn carried(&self) -> Option<(&'static str, usize)> {
+        let Some(Held::File(id, _, true)) = self.held else { return None };
+        let Inside::Files(f) = &self.wins[self.index(id)?].inside else { return None };
+        Some((f.all.get(f.at)?.icon, f.picked.len().max(1)))
+    }
+    /// The folder that lies there.
+    fn target(&self, a: &Act) -> Option<PathBuf> {
+        let of = |id: u64| match &self.wins[self.index(id)?].inside {
+            Inside::Files(f) => Some(f),
+            _ => None,
+        };
+        match a {
+            Act::Row(id, k) => {
+                let f = of(*id)?;
+                let e = f.all.get(*k).filter(|e| e.dir);
+                Some(e.map_or(f.dir.clone(), |e| f.dir.join(&e.name)))
+            }
+            Act::Inside(id) => Some(of(*id)?.dir.clone()),
+            Act::Place(id, n) => Some(of(*id)?.places.get(*n)?.to.clone()),
+            Act::Crumb(id, n) => Some(of(*id)?.crumbs().get(*n)?.1.clone()),
+            Act::Dock(n) => {
+                let a = self.store.config.apps.get(self.dock_apps().get(*n)?)?;
+                match a.command.as_str() {
+                    "@trash" => Some(files::trash()),
+                    "@files" => Some(files::home()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    fn let_fall(&mut self, id: u64, p: (i32, i32), copy: bool) {
+        self.dirty = true;
+        let Some(to) = self.at(p).and_then(|a| self.target(&a)) else { return };
+        let Some(Inside::Files(f)) = self.index(id).map(|i| &self.wins[i].inside) else { return };
+        let all = f.meant();
+        // onto itself, or where it was: nothing
+        if all.contains(&to) || (!copy && to == f.dir) {
+            return;
+        }
+        if self.lively() {
+            self.sparks.push((p, Instant::now()));
+        }
+        self.bring(all, to, !copy);
+    }
+    fn edit(&mut self, p: &std::path::Path) {
         let editor = self.store.config.apps.get("c-editor").map_or("${EDITOR:-vi}".into(), |a| a.command.clone());
         let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-        let quoted = path.replace('\'', "'\\''");
+        let quoted = p.to_string_lossy().replace('\'', "'\\''");
         self.open_shell(&name, "editor", &format!("{editor} '{quoted}'"));
     }
     fn files_key(&mut self, i: usize, code: Code, mods: u8) {
         let Inside::Files(f) = &mut self.wins[i].inside else { return };
         self.dirty = true;
+        if let Some(t) = &mut f.typing {
+            match code {
+                Code::Esc => f.typing = None,
+                Code::Enter | Code::Tab => {
+                    if let Err(e) = f.rename() {
+                        self.tell(e);
+                    }
+                }
+                Code::Back => _ = t.pop(),
+                Code::Char('u') if mods & keys::CTRL != 0 => t.clear(),
+                Code::Char(c) if mods & !keys::SHIFT == 0 => t.push(c),
+                _ => {}
+            }
+            return;
+        }
+        if let Code::Char(c) = code {
+            let does = match c.to_ascii_lowercase() {
+                'c' => "copy",
+                'x' => "cut",
+                'v' => "paste",
+                'd' => "twice",
+                'n' => "new",
+                'a' => "all",
+                _ => "",
+            };
+            if !does.is_empty() && (mods == keys::CTRL || mods == keys::CMD) {
+                return self.file_do(does);
+            }
+            if c == ' ' && mods == 0 {
+                let p = (self.canvas.w / 2 - 60, self.canvas.h / 3);
+                self.mode = Mode::File { row: !f.all.is_empty(), at: 0, place: p };
+                return;
+            }
+        }
         let (last, across) = (f.all.len().saturating_sub(1), f.across.get());
         match code {
             Code::Left | Code::Right if mods == keys::ALT => f.turn(code == Code::Left),
@@ -619,18 +1010,12 @@ impl Desk {
             Code::End | Code::PageDown => f.at = last,
             Code::Back | Code::Up => f.up(),
             Code::Enter | Code::Down => self.open_entry(i),
-            Code::Delete => {
-                let t = f.throw().unwrap_or_else(|e| e);
-                self.tell(t);
-            }
-            Code::Char('.') => {
-                f.hidden = !f.hidden;
-                f.read();
-            }
+            Code::Esc => f.picked.clear(),
+            Code::F(2) => return self.file_do("rename"),
+            Code::Delete => return self.file_do("throw"),
+            Code::Char('.') => return self.file_do("hidden"),
             Code::Char(c) if mods & !keys::SHIFT == 0 && !f.all.is_empty() => {
-                let n = f.all.len();
-                let is = |k: &usize| f.all[*k].name.to_lowercase().starts_with(c.to_ascii_lowercase());
-                f.at = (1..=n).map(|k| (f.at + k) % n).find(is).unwrap_or(f.at);
+                f.seek(c);
             }
             _ => {}
         }
@@ -671,6 +1056,16 @@ impl Desk {
                 self.mode = Mode::Icon { n, at: 0 };
                 self.dirty = true;
             }
+        }
+        for w in &mut self.wins {
+            if let Inside::Files(f) = &mut w.inside {
+                self.dirty |= f.poll();
+            }
+        }
+        if self.step.due() {
+            let on = self.looping();
+            self.dirty |= on || self.looped; // once more at the end, as it was
+            self.looped = on;
         }
         if self.blink.due() {
             self.dirty |= self.loading() || (self.swell > 0. && self.swell_to() == 0.);
@@ -804,7 +1199,7 @@ impl Desk {
             let state = if w.hidden { "hidden".into() } else if w.space != self.space { format!("space {}", w.space + 1) } else { String::new() };
             add(w.name.chars().take(26).collect(), &state, Do::Window(w.id));
         }
-        let one = matches!(a.command.as_str(), "@settings" | "@machine"); // of these there is never a second
+        let one = matches!(a.command.as_str(), "@settings" | "@machine" | "@notes" | "@calendar" | "@reminders" | "@weather"); // of these there is never a second
         if !one || wins.is_empty() {
             add(if wins.is_empty() { format!("Open {}", a.name) } else { "New window".into() }, "", Do::New(id.clone()));
         }
@@ -836,7 +1231,17 @@ impl Desk {
             _ => self.run_app(&id),
         }
     }
+    /// As many as there is room for; the last one always.
     pub fn dock_apps(&self) -> Vec<String> {
+        let (mut v, side) = (self.dock_all(), self.store.config.dock.place != "bottom");
+        let room = if side { self.canvas.h - 2 * self.geo.ch / self.geo.p } else { self.canvas.w };
+        let fit = ((room - 14) / 42).max(0) as usize;
+        if fit > 1 && v.len() > fit {
+            v.drain(fit - 1..v.len() - 1);
+        }
+        v
+    }
+    fn dock_all(&self) -> Vec<String> {
         let c = &self.store.config;
         let mut v: Vec<String> = c.apps.iter().filter(|(_, a)| a.dock).map(|(k, _)| k.clone()).collect();
         v.sort_by_key(|k| c.dock.order.iter().position(|o| o == k).unwrap_or(99)); // the rest as it was
@@ -883,6 +1288,7 @@ impl Desk {
                     hidden: false,
                     before: None,
                     squeezed: None,
+                    since: Instant::now(),
                 });
                 let i = self.wins.len() - 1;
                 self.put(i, (x, y, w, h));
@@ -909,18 +1315,21 @@ impl Desk {
                 let to = self.store.config.web.start.clone();
                 self.open_web(&a.name, &a.icon, &to);
             }
-            "@machine" => {
-                if let Some(id) = self
-                    .wins
-                    .iter()
-                    .find(|w| matches!(w.inside, Inside::Machine))
-                    .map(|w| w.id)
-                {
+            // of these there is one
+            "@machine" | "@notes" | "@calendar" | "@reminders" | "@weather" => {
+                if let Some(id) = self.wins.iter().find(|w| w.icon == a.icon).map(|w| w.id) {
                     return self.raise(id);
                 }
-                self.add(&a.name, &a.icon, self.geo.cells(180, 132), |_, _, _| {
-                    Ok(Inside::Machine)
-                });
+                let (size, inside): (_, Inside) = match a.command.as_str() {
+                    "@machine" => ((270, 226), Inside::Machine),
+                    "@notes" => ((380, 230), Inside::App(Box::new(Notes::new(apps::home().join("notes"))))),
+                    "@calendar" => ((440, 244), Inside::App(Box::new(Calendar::new(self.book.clone())))),
+                    "@reminders" => ((230, 230), Inside::App(Box::new(Reminders::new(self.book.clone())))),
+                    _ => ((320, 270), Inside::App(Box::new(Weather::new(self.sky.clone())))),
+                };
+                let size = self.geo.cells(size.0, size.1);
+                self.add(&a.name, &a.icon, size, |_, _, _| Ok(inside));
+                self.look_up();
             }
             c => self.open_shell(&a.name, &a.icon, c),
         }
@@ -1162,6 +1571,10 @@ impl Desk {
                     "lines" => self.set(&format!("{l}.lines"), (v == "true").into()),
                     "glass" => self.set(&format!("{l}.glass"), v.into()),
                     "windows.zoom" => self.set(k, (v == "true").into()),
+                    "widgets.show" => {
+                        self.widgets_since = Instant::now();
+                        self.set(k, (v == "true").into());
+                    }
                     "wallpaper" => {
                         let all = &crate::canvas::WALLPAPERS;
                         let i = all
@@ -1188,7 +1601,7 @@ impl Desk {
                 all.into_iter().for_each(|w| self.close(w));
             }
             Do::Shift(app, by) => {
-                let mut all = self.dock_apps();
+                let mut all = self.dock_all();
                 if let Some(i) = all.iter().position(|a| *a == app) {
                     let to = (i as i32 + by).clamp(0, all.len() as i32 - 1) as usize;
                     all.swap(i, to);
@@ -1196,6 +1609,7 @@ impl Desk {
                     self.mode = Mode::Icon { n: to, at: 0 };
                 }
             }
+            Do::File(what) => self.file_do(what),
             Do::Off(app) => {
                 self.set(&format!("apps.{app}.dock"), false.into());
                 self.tell("It is still in the search, and in the settings of the dock");
@@ -1355,6 +1769,18 @@ impl Desk {
                 Do::Set("windows.zoom", (!c.windows.zoom).to_string()),
             ),
             f(
+                "Widgets",
+                if c.widgets.show { "On" } else { "Off" }.into(),
+                c.widgets.show,
+                Do::Set("widgets.show", (!c.widgets.show).to_string()),
+            ),
+            f(
+                "Clock",
+                match c.bar.clock.as_str() { "12" => "12 hours", "off" => "None", _ => "24 hours" }.into(),
+                false,
+                Do::Set("bar.clock", if c.bar.clock == "24" { "12" } else { "24" }.into()),
+            ),
+            f(
                 "Settings",
                 "All of them".into(),
                 false,
@@ -1469,6 +1895,14 @@ impl Desk {
                     );
                     *at = 0;
                     self.dirty = true;
+                } else if let Some(i) = self.front().filter(|i| matches!(self.wins[*i].inside, Inside::App(_) | Inside::Files(_))) {
+                    let t = String::from_utf8_lossy(&b);
+                    match &mut self.wins[i].inside {
+                        Inside::App(a) => a.paste(&t),
+                        Inside::Files(f) => f.typing.iter_mut().for_each(|n| n.extend(t.chars().filter(|c| !c.is_control()))),
+                        _ => {}
+                    }
+                    self.said(i, None);
                 } else if let Some(i) = self.front().filter(|i| matches!(self.wins[*i].inside, Inside::Web(_))) {
                     let t = String::from_utf8_lossy(&b);
                     if let (Inside::Web(p), Some(br)) = (&mut self.wins[i].inside, &mut self.browser) {
@@ -1547,6 +1981,10 @@ impl Desk {
                     Inside::Machine => {}
                     Inside::Web(_) => self.web_key(i, code, mods),
                     Inside::Files(_) => self.files_key(i, code, mods),
+                    Inside::App(a) => {
+                        let r = a.key(code, mods);
+                        self.said(i, r);
+                    }
                 }
             }
             Mode::Menu { open, at } => {
@@ -1612,6 +2050,16 @@ impl Desk {
                         };
                     }
                 }
+            }
+            Mode::File { row, at, place } => {
+                let (row, a, place) = (*row, *at, *place);
+                let mut all = self.file_menu(row);
+                self.dirty = true;
+                self.mode = match code {
+                    Code::Enter if a < all.len() => return self.act(all.swap_remove(a).what),
+                    Code::Up | Code::Down => Mode::File { row, at: up_down(a, all.len()), place },
+                    _ => Mode::Plain,
+                };
             }
             Mode::Icon { n, at } => {
                 let (n, a) = (*n, *at);
@@ -1912,6 +2360,17 @@ impl Desk {
         let (moves, wheel) = (b & 32 != 0, b & 64 != 0);
         if wheel {
             match act {
+                Some(Act::App(id, _)) => {
+                    if let Some(Inside::App(a)) = self.index(id).map(|i| &mut self.wins[i].inside) {
+                        a.wheel(b & 1 == 1);
+                        self.hand = Instant::now();
+                        self.said(self.index(id).unwrap_or(0), None);
+                    }
+                }
+                Some(Act::Inside(id)) if self.index(id).is_some_and(|i| matches!(self.wins[i].inside, Inside::Files(_))) => {
+                    let i = self.index(id).unwrap_or(0);
+                    self.files_key(i, if b & 1 == 0 { Code::Up } else { Code::Down }, 0);
+                }
                 Some(Act::Inside(id)) => self.to_shell(id, b, p, down),
                 Some(Act::Tab(id, _) | Act::Row(id, _) | Act::Step(id, ..)) => {
                     if let Some(i) = self.index(id) {
@@ -2004,6 +2463,15 @@ impl Desk {
             }
             Some(Held::Shell(id)) => self.to_shell(*id, b, p, true),
             Some(Held::Other) => {}
+            Some(Held::File(id, from, on)) => {
+                let (id, from) = (*id, *from);
+                let far = *on || (p.0 - from.0).abs() + (p.1 - from.1).abs() > g.cw;
+                self.held = Some(Held::File(id, from, far));
+                if act != self.over {
+                    (self.over, self.over_since) = (act, Instant::now());
+                }
+                self.dirty |= far;
+            }
             Some(Held::Icon(..)) => {
                 self.dirty |= self.swell > 0.;
                 self.over = act;
@@ -2012,6 +2480,12 @@ impl Desk {
                 if let (Mode::Icon { n, at }, Some(Act::Item(i))) = (&self.mode, &act) {
                     if i != at {
                         self.mode = Mode::Icon { n: *n, at: *i };
+                        self.dirty = true;
+                    }
+                }
+                if let (Mode::File { row, at, place }, Some(Act::Item(i))) = (&self.mode, &act) {
+                    if i != at {
+                        self.mode = Mode::File { row: *row, at: *i, place: *place };
                         self.dirty = true;
                     }
                 }
@@ -2054,7 +2528,7 @@ impl Desk {
                 if act != self.over {
                     let names = |a: &Option<Act>| !matches!(a, None | Some(Act::Nothing | Act::Inside(_) | Act::Title(_) | Act::Edge(..)));
                     self.dirty |= names(&act) || names(&self.over);
-                    self.over = act;
+                    (self.over, self.over_since) = (act, Instant::now());
                 }
             }
         }
@@ -2071,8 +2545,8 @@ impl Desk {
             (Mode::Menu { .. }, Some(Act::Item(_) | Act::Bar(_)))
             | (Mode::Search { .. }, Some(Act::Found(_) | Act::Nothing)) => {}
             (Mode::Control { .. }, Some(Act::Control(_) | Act::Nothing)) => {}
-            (Mode::Icon { .. }, Some(Act::Item(_) | Act::Nothing)) => {}
-            (Mode::Menu { .. } | Mode::Search { .. } | Mode::Control { .. } | Mode::Icon { .. }, _) => {
+            (Mode::Icon { .. } | Mode::File { .. }, Some(Act::Item(_) | Act::Nothing)) => {}
+            (Mode::Menu { .. } | Mode::Search { .. } | Mode::Control { .. } | Mode::Icon { .. } | Mode::File { .. }, _) => {
                 self.mode = Mode::Plain;
                 return;
             }
@@ -2089,6 +2563,7 @@ impl Desk {
                 | Act::Folder(w, _)
                 | Act::Place(w, _)
                 | Act::Crumb(w, _)
+                | Act::App(w, _)
                 | Act::Step(w, ..),
             ) => Some(*w),
             _ => None,
@@ -2099,6 +2574,39 @@ impl Desk {
             }
         }
         let i = win.and_then(|w| self.index(w));
+        // a name that is being written is done with a click anywhere else
+        for k in 0..self.wins.len() {
+            if let Inside::Files(f) = &mut self.wins[k].inside {
+                if let Err(e) = f.rename() {
+                    self.tell(e);
+                }
+            }
+        }
+        // in a folder the other button asks what can be done, and a hand with Ctrl takes several
+        if let (Some(i), Some(Act::Row(..) | Act::Inside(_))) = (i, &act) {
+            if let Inside::Files(f) = &mut self.wins[i].inside {
+                let row = if let Some(Act::Row(_, r)) = act { Some(r) } else { None };
+                if b & 3 == 2 {
+                    match row.and_then(|r| f.all.get(r).map(|e| (r, e.name.clone()))) {
+                        Some((r, n)) => {
+                            if !f.picked.contains(&n) {
+                                f.picked.clear();
+                            }
+                            f.at = r;
+                        }
+                        None => f.picked.clear(),
+                    }
+                    self.mode = Mode::File { row: row.is_some(), at: 0, place: (p.0 / g.p, p.1 / g.p) };
+                    return;
+                }
+                match row {
+                    Some(r) if b & 24 != 0 => return f.pick(r),
+                    Some(r) if f.all.get(r).is_some_and(|e| !f.picked.contains(&e.name)) => f.picked.clear(),
+                    None => return f.picked.clear(),
+                    _ => {}
+                }
+            }
+        }
         match act {
             None => {
                 if b & 3 == 2 {
@@ -2108,6 +2616,24 @@ impl Desk {
                 }
             }
             Some(Act::Nothing | Act::Tray) => {}
+            Some(Act::Widget(n)) => {
+                let all = &self.store.config.apps;
+                let id = all.iter().find(|a| a.1.command == crate::widgets::APPS[n]).map(|a| a.0.clone());
+                match id {
+                    Some(id) => self.run_app(&id),
+                    None => self.tell("Its app is not in the settings any more"),
+                }
+            }
+            Some(Act::App(_, n)) => {
+                let twice = self.tap.2 == 100 + n as u32 && self.tap.0.elapsed().as_millis() < 450;
+                self.tap = (Instant::now(), p, if twice { 1 } else { 100 + n as u32 });
+                if let Some(i) = i.filter(|_| b & 3 == 0) {
+                    if let Inside::App(a) = &mut self.wins[i].inside {
+                        let r = a.click(n, (p.0 / g.p, p.1 / g.p), twice);
+                        self.said(i, r);
+                    }
+                }
+            }
             Some(Act::Inside(id)) => {
                 self.held = Some(Held::Shell(id));
                 self.to_shell(id, b, p, true);
@@ -2156,6 +2682,11 @@ impl Desk {
                     self.act(what);
                 } else if let Mode::Icon { n: icon, .. } = self.mode {
                     let mut all = self.icon_menu(icon);
+                    if n < all.len() {
+                        self.act(all.swap_remove(n).what);
+                    }
+                } else if let Mode::File { row, .. } = self.mode {
+                    let mut all = self.file_menu(row);
                     if n < all.len() {
                         self.act(all.swap_remove(n).what);
                     }
@@ -2210,6 +2741,7 @@ impl Desk {
             }
             Some(Act::Tab(_, t)) => {
                 if let Some(i) = i {
+                    self.wins[i].since = Instant::now();
                     self.wins[i].inside = Inside::Settings {
                         tab: t,
                         row: 0,
@@ -2225,6 +2757,8 @@ impl Desk {
                         self.tap = (Instant::now(), p, 7);
                         if twice {
                             self.open_entry(i);
+                        } else {
+                            self.held = Some(Held::File(win.unwrap_or(0), p, false));
                         }
                         return;
                     }
@@ -2299,6 +2833,7 @@ impl Desk {
                 }
             }
             Some(Held::Shell(id)) => self.to_shell(id, b, p, false),
+            Some(Held::File(id, _, true)) => self.let_fall(id, p, b & 24 != 0),
             Some(Held::Icon(n, _)) if self.at(p) == Some(Act::Dock(n)) => self.dock_click(n),
             _ => {}
         }
@@ -2322,6 +2857,7 @@ impl Desk {
     pub fn moving(&self) -> bool {
         let young = |t: Instant, ms: f32| motion::part(t, ms) < 1.;
         !self.comes.is_empty()
+            || self.scenes()
             || !self.ghosts.is_empty()
             || !self.hops.is_empty()
             || !self.sparks.is_empty()
@@ -2338,7 +2874,12 @@ impl Desk {
 
     /// Pages wait to be drawn finely again.
     pub fn soon(&self) -> bool {
-        self.soft.is_some() || self.loading() || matches!(self.held, Some(Held::Icon(..)))
+        self.soft.is_some()
+            || self.loading()
+            || self.looped
+            || self.looping()
+            || self.wins.iter().any(|w| matches!(&w.inside, Inside::Files(f) if f.waits()))
+            || matches!(self.held, Some(Held::Icon(..)))
     }
     fn loading(&self) -> bool {
         self.here().iter().any(|i| matches!(&self.wins[*i].inside, Inside::Web(p) if p.busy))
@@ -2403,7 +2944,7 @@ impl Desk {
         }
         let panel = self.mode.panel();
         if panel != self.panel {
-            let (at, dy) = (self.panel_at.take(), if self.panel == 4 { 6 } else { -6 });
+            let (at, dy) = (self.panel_at.take(), if matches!(self.panel, 4 | 5) { 6 } else { -6 });
             if self.panel != 0 {
                 self.fade(at, 0, dy);
             }

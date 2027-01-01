@@ -187,6 +187,18 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
             yes("bar.temperature", "Temperature", "of this machine"),
             yes("bar.load", "Load", "how busy it is"),
             yes("bar.spaces", "Spaces", "four dots, one for each"),
+            yes("widgets.show", "Widgets", "on the desktop, at the right"),
+            yes("widgets.weather", "Weather", "as a widget"),
+            Row {
+                path: "widgets.place".into(),
+                name: "Town".into(),
+                line: "for the weather: just type".into(),
+                kind: Kind::Text,
+            },
+            pick("widgets.unit", "Degrees", "of the weather", &[("c", "Celsius"), ("f", "Fahrenheit")]),
+            yes("widgets.calendar", "Calendar", "as a widget"),
+            yes("widgets.reminders", "Reminders", "as a widget"),
+            yes("widgets.machine", "Machine", "as a widget"),
         ],
         3 => vec![
             pick(

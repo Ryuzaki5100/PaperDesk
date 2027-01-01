@@ -1,5 +1,5 @@
 """Uses the desktop as a person would, by hand and by keys, and checks what is there afterwards. argv: the program."""
-import os, re, subprocess, sys, time
+import json, os, re, subprocess, sys, time
 from eye import Eye
 
 DESK = sys.argv[1] if len(sys.argv) > 1 else "target/debug/desk"
@@ -107,13 +107,41 @@ back = at("1 thing"); t.click(back[0] - 9, back[1]); check("the back button", ha
 t.click(back[0] - 6, back[1]); check("the forward button", has("deep") and gone("paper 2"))
 key("\x1b[1;3D", .3); check("back by key", has("paper 2")); key("\x1b[1;3C", .3); check("forward by key", has("deep"))
 n = max(y for y, l in enumerate(t.text().split("\n")) if "Home" in l); t.click(t.text().split("\n")[n].index("Home") + .5, n + .5); check("the path below leads out again", has("Documents") and gone("deep"))
+
+# the other button, copies, names, things carried
+D = H + "/home/Documents/"; isf = os.path.isfile
+def until(f): return t.wait(3, lambda _: f())
+t.wait(.3); key("\r"); has("paper 2"); key("\t", .5); t.click(*at("paper 2"), b=2); check("the other button says what can be done", has("Rename") and has("To the trash"))
+t.click(*at("Copy")); t.wait(.3); key("\x16"); check("copied beside it, nothing written over", until(lambda: isf(D + "paper 2 2.txt")) and isf(D + "paper 2.txt"))
+has("paper 2 2"); t.click(*at("paper 2 2")); key("\x1bOQ", .2); key("\x15new.txt\r", .4); check("a new name", until(lambda: isf(D + "new.txt")) and has("new.txt"))
+x, y = at("new.txt"); to = at("old"); t.move(x, y); t.down(x, y)
+for i in range(1, 6): t.move(x + (to[0] + 3 - x) * i / 5, y + (to[1] - y) * i / 5, True)
+t.wait(.2); t.up(to[0] + 3, to[1]); check("carried into a folder", until(lambda: isf(D + "old/new.txt") and not isf(D + "new.txt")))
+t.wait(.5); t.click(*at("paper 2")); key("\x18", .2); key("old\r"); has("deep"); key("\x16"); check("cut, and pasted elsewhere", until(lambda: isf(D + "old/paper 2.txt") and not isf(D + "paper 2.txt")))
+key("\x0e", .5); key("\x15mine\r", .4); check("a new folder with a name", until(lambda: os.path.isdir(D + "old/mine")))
+key("\x1bw", .3)
+
+# the small programs
+DATA = H + "/home/.local/share/paperdesk/"
+def app(n, sign): key("\0", .3); key(n + "\r", .5); return has(sign)
+ok = app("calendar", "Today"); key("14:30 Lunch\r", .4); check("the calendar takes an event", ok and has("Lunch") and "14:30" in open(DATA + "diary.json").read()); key("\x1bw", .3)
+ok = app("reminders", "to do"); key("Milk tomorrow 9:00\r", .4); key("Bread\r", .4); ok &= has("Tomorrow 09:00") and has("2 to do")
+t.click(at("Bread")[0] - 4, at("Bread")[1]); check("reminders are written down and ticked", ok and has("1 to do")); key("\x1bw", .3)
+ok = app("notes", "1 note"); key("Garden\rtomatoes", .3); key("\x1bw", .4); n = os.listdir(DATA + "notes"); check("a note is kept", ok and len(n) == 1 and open(DATA + "notes/" + n[0]).read() == "Garden\ntomatoes\n")
+check("the machine says how it is", app("machine", "Processor") and has("Memory") and has("Disk") and has("Running for") and has("Network in", 5)); key("\x1bw", .3)
+json.dump({"tasks": [{"text": "Tea is ready", "day": "2020-01-01"}]}, open(DATA + "diary.json", "w"))
+subprocess.run([DESK, "stop"], env={**ENV, "PAPERDESK_SOCKET": H + "/s"}); t.wait(.5)
+t = Eye(120, 40, home=H, pixels=False, cell=(8, 16), desk=DESK, env={"SHELL": "/bin/sh", "HOME": H + "/home"}); check("a reminder that is due rings", has("Reminder: Tea is ready", 5))
 subprocess.run([DESK, "stop"], env={**ENV, "PAPERDESK_SOCKET": H + "/s"}); t.wait(.5)
 
 # with pixels: whatever moves comes to rest, and then nothing more is sent
+os.makedirs(HOME + "p/config", exist_ok=True); f = open(HOME + "p/config/settings.toml", "w"); f.write('[bar]\nclock = "off"\n'); f.close()
 w = Eye(130, 44, (16, 32), home=HOME + "p", desk=DESK, env={"SHELL": "/bin/sh"}); w.wait(2.2)
-rest = w.image().tobytes()
 def quiet():
     w.wait(1); n = w.bytes; w.wait(.9); return w.bytes - n < 400
+for i in range(6):  # a shell may take its time
+    if quiet(): break
+rest = w.image().tobytes()
 for name, on, off in [("control center", "\x1bi", "\x1b"), ("search", "\0", "\x1b"), ("hide and show", "\x1bm", "\x1bo\x1b[C\r")]:
     w.send(on); q = quiet(); there = w.image().tobytes() != rest; w.send(off); q &= quiet()
     check(f"{name}: comes, goes, and all is as it was", q and there and w.image().tobytes() == rest)
