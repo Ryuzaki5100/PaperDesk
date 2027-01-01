@@ -798,59 +798,235 @@ fn window(p: &mut Pen, w: &Win, front: bool) -> Option<Cursor> {
     None
 }
 
+/// A small sign, 9 by 8.
+fn sign(name: &str) -> [&'static str; 8] {
+    match name {
+        "home" => ["....#....", "...###...", "..#####..", ".#######.", "#########", ".###.###.", ".###.###.", ".###.###."],
+        "desktop" => ["#########", "#.......#", "#.......#", "#.......#", "#########", "....#....", "..#####..", "........."],
+        "down" => ["....#....", "....#....", "....#....", ".#..#..#.", "..#.#.#..", "...###...", "....#....", "#########"],
+        "picture" => ["#########", "#.......#", "#.##....#", "#.##..#.#", "#....####", "#.#.#####", "#########", "........."],
+        "music" => ["...#####.", "...#...#.", "...#...#.", "...#...#.", ".###.###.", "####.###.", ".##...#..", "........."],
+        "disk" => [".#######.", "#.......#", "#.......#", "#########", "#.......#", "#.....#.#", "#########", "........."],
+        "trash" => ["...###...", "#########", ".#.....#.", ".#.#.#.#.", ".#.#.#.#.", ".#.#.#.#.", ".#.....#.", ".#######."],
+        "notes" => [".#######.", ".#.....#.", ".#.###.#.", ".#.....#.", ".#.###.#.", ".#.....#.", ".#######.", "........."],
+        "web" => ["..#####..", ".#..#..#.", "#...#...#", "#########", "#...#...#", ".#..#..#.", "..#####..", "........."],
+        "shell" => ["#########", "#.......#", "#.#.....#", "#..#....#", "#.#..##.#", "#.......#", "#########", "........."],
+        "files" => [".###.....", "#########", "#########", "#########", "#########", "#########", "#########", "........."],
+        "icons" => ["###...###", "###...###", "###...###", ".........", ".........", "###...###", "###...###", "###...###"],
+        "list" => ["#.#######", ".........", "#.#######", ".........", ".........", "#.#######", ".........", "#.#######"],
+        _ => [".#####...", ".#...##..", ".#...###.", ".#.....#.", ".#.....#.", ".#.....#.", ".#######.", "........."],
+    }
+}
+fn mark(p: &mut Pen, name: &str, x: i32, y: i32, ink: u8) {
+    for (j, row) in sign(name).iter().enumerate() {
+        for (i, _) in row.bytes().enumerate().filter(|d| d.1 == b'#') {
+            p.c.dot(x + i as i32, y + j as i32, ink);
+        }
+    }
+}
+/// What does not fit ends in two dots.
+fn short(p: &Pen, t: &str, room: i32) -> String {
+    if p.c.wide(t) <= room {
+        return t.into();
+    }
+    let most = (room as usize / (p.c.wide("mm") - p.c.wide("m")).max(1) as usize).max(3);
+    t.chars().take(most - 2).chain("..".chars()).collect()
+}
+
 fn folder(p: &mut Pen, id: u64, f: &Files, (x, y, w, h): R, front: bool) {
     let plain = p.c.plain();
     let quiet = if p.paper { QUIET } else { TEXT };
-    let n = f.all.len();
-    p.c.text(x + 9, y + 4, &if n == 1 { "1 thing".to_string() } else { format!("{n} things") }, quiet);
-    let home = crate::files::home();
-    let path = match f.dir.strip_prefix(&home) {
-        Ok(r) if r.as_os_str().is_empty() => "~".to_string(),
-        Ok(r) => format!("~/{}", r.display()),
-        _ => f.dir.display().to_string(),
-    };
-    let room = ((w - 100) / 6).max(4) as usize;
-    let path: String = path.chars().skip(path.chars().count().saturating_sub(room)).collect();
-    p.c.right(x + w - 9, y + 4, &path, quiet);
-    if !plain {
-        p.c.rect(x, y + 14, w, 1, if p.paper { TOP } else { QUIET });
+    let (ground, line) = if p.paper { (GROUND, TOP) } else { (LIFT, QUIET) };
+    let soft = if p.paper { LIFT } else { DEEP };
+    let list = p.d.store.config.folders.view == "list";
+    // above: back, forward, how many there are, and how they are shown
+    p.c.rect(x, y, w, TOOLS, ground);
+    p.c.rect(x, y + TOOLS - 1, w, 1, line);
+    p.hit((x, y, w, TOOLS), Act::Nothing);
+    for (k, right) in [(0, false), (1, true)] {
+        let (bx, act, can) = (x + 6 + k * 16, Act::Folder(id, k as u8), f.can(!right));
+        if can && p.at(&act) {
+            p.c.field(bx - 3, y + 2, 15, 13, soft, soft, p.round);
+        }
+        let ink = if !can { soft } else if p.paper { TOP } else { TEXT };
+        if plain {
+            p.c.text(bx, y + 1, if right { ">" } else { "<" }, if can { TOP } else { QUIET });
+        } else {
+            for k in 0..5 {
+                p.c.rect(if right { bx + 4 + k } else { bx + 4 - k }, y + 4 + k, 1, 9 - 2 * k, ink);
+            }
+        }
+        p.hit((bx - 4, y, 16, TOOLS), act);
     }
+    let n = f.all.len();
+    p.c.text(x + 44, y + if plain { 1 } else { 5 }, &if n == 1 { "1 thing".to_string() } else { format!("{n} things") }, quiet);
+    for (k, name) in [(2, "icons"), (3, "list")] {
+        let (bx, act, on) = (x + w - 42 + (k - 2) * 20, Act::Folder(id, k as u8), list == (k == 3));
+        if on || p.at(&act) {
+            p.c.field(bx - 4, y + 2, 17, 13, soft, if on { line } else { soft }, p.round);
+        }
+        if plain {
+            p.c.text(bx, y + 1, if k == 2 { "#" } else { "=" }, if on { TOP } else { QUIET });
+        } else {
+            mark(p, name, bx, y + 4, if on { TOP } else { quiet });
+        }
+        p.hit((bx - 5, y, 19, TOOLS), act);
+    }
+    // below: where this folder lies
+    let foot = if plain { 16 } else { 15 };
+    let fy = y + h - foot;
+    p.c.rect(x, fy, w, foot, ground);
+    p.c.rect(x, fy, w, 1, line);
+    p.hit((x, fy, w, foot), Act::Nothing);
+    let crumbs = f.crumbs();
+    let wide = |p: &Pen, t: &str| p.c.wide(&t.chars().take(24).collect::<String>()) + 14;
+    // the last ones matter most
+    let mut from = crumbs.len() - 1;
+    let mut all = wide(p, &crumbs[from].0);
+    while from > 0 && all + wide(p, &crumbs[from - 1].0) < w - 16 {
+        from -= 1;
+        all += wide(p, &crumbs[from].0);
+    }
+    let mut cx = x + 9;
+    for (k, (name, _)) in crumbs.iter().enumerate().skip(from) {
+        let (last, name, act) = (k + 1 == crumbs.len(), name.chars().take(24).collect::<String>(), Act::Crumb(id, k));
+        let nw = p.c.wide(&name);
+        if !last && p.at(&act) {
+            p.c.field(cx - 3, fy + 2, nw + 6, 11, soft, soft, p.round);
+        }
+        p.c.text(cx, fy + if plain { 1 } else { 5 }, &name, if last { TOP } else { quiet });
+        if !last {
+            if plain {
+                p.c.text(cx + nw + 2, fy + 1, ">", QUIET);
+            } else {
+                for j in 0..3 {
+                    p.c.rect(cx + nw + 4 + j, fy + 5 + j, 1, 5 - 2 * j, quiet);
+                }
+            }
+        }
+        p.hit((cx - 3, fy, nw + 8, foot), act);
+        cx += nw + 14;
+    }
+    let (mut x, y, mut w, h) = (x, y + TOOLS, w, h - TOOLS - foot);
+    // at the side: places
+    if w >= 250 {
+        let (side, step) = (88, if plain { 16 } else { 15 });
+        p.c.rect(x, y, side, h, ground);
+        p.c.rect(x + side - 1, y, 1, h, line);
+        p.hit((x, y, side, h), Act::Nothing);
+        p.c.text(x + 8, y + if plain { 0 } else { 5 }, "Places", quiet);
+        for (k, e) in f.places.iter().enumerate() {
+            let (ry, act, here) = (y + 16 + k as i32 * step, Act::Place(id, k), e.to == f.dir);
+            if ry + step > y + h {
+                break;
+            }
+            if here || p.at(&act) {
+                p.c.field(x + 4, ry, side - 9, step - 1, soft, if here { line } else { soft }, p.round);
+            }
+            if !plain {
+                mark(p, e.sign, x + 9, ry + 3, if here { TOP } else { quiet });
+            }
+            p.c.text(x + if plain { 8 } else { 23 }, ry + if plain { 0 } else { 4 }, e.name, if here || p.paper { TOP } else { TEXT });
+            p.hit((x, ry, side - 1, step), act);
+        }
+        x += side;
+        w -= side;
+    }
+    f.across.set(if list { 1 } else { across(w) as usize });
     if let Some(t) = &f.trouble {
         p.c.middle(x, y + h / 2, w, t, quiet);
         return;
     }
-    let (cols, step, top) = (across(w + 2), if plain { 56 } else { 54 }, y + 21);
-    let fit = ((h - 21) / step).max(1) as usize;
-    let row = f.at / cols as usize;
-    let rows = n.div_ceil(cols as usize);
+    if n == 0 {
+        p.c.middle(x, y + h / 2, w, "Nothing in here", quiet);
+        return;
+    }
+    let bar = |p: &mut Pen, first: usize, fit: usize, rows: usize, top: i32| {
+        if rows > fit {
+            let all = y + h - 3 - top;
+            let b = (all * fit as i32 / rows as i32).max(8);
+            let a = (all - b) * first as i32 / (rows - fit).max(1) as i32;
+            p.c.rect(x + w - 4, top + a, 2, b, QUIET);
+        }
+    };
     // the chosen one is always seen
-    let first = (row + 1).saturating_sub(fit.max(1)).max(row.saturating_sub(fit / 2).min(rows.saturating_sub(fit)));
+    let see = |row: usize, fit: usize, rows: usize| (row + 1).saturating_sub(fit).max(row.saturating_sub(fit / 2).min(rows.saturating_sub(fit)));
+    if list {
+        let step = if plain { 16 } else { 14 };
+        let (date, size, sort) = (w >= 170, w >= 230, w >= 290);
+        // from the right: kind, size, when it was changed
+        let sx = x + w - 10 - if sort { 52 } else { 0 };
+        let dx = sx - if size { 50 } else { 0 };
+        let end = dx - if date { 76 } else { 0 };
+        let ty = y + if plain { 0 } else { 4 };
+        p.c.text(x + 24, ty, "Name", quiet);
+        if date {
+            p.c.text(end + 6, ty, "Changed", quiet);
+        }
+        if size {
+            p.c.right(sx - 4, ty, "Size", quiet);
+        }
+        if sort {
+            p.c.text(sx + 6, ty, "Kind", quiet);
+        }
+        if !plain {
+            p.c.rect(x, y + 14, w, 1, line);
+        }
+        let top = y + 16;
+        let fit = ((h - 17) / step).max(1) as usize;
+        let first = see(f.at, fit, n);
+        for (k, e) in f.all.iter().enumerate().skip(first).take(fit) {
+            let (ry, on, act) = (top + (k - first) as i32 * step, k == f.at, Act::Row(id, k));
+            if on {
+                let c = if front { SEL } else { soft };
+                p.c.field(x + 4, ry, w - 11, step, c, c, p.round);
+            } else if p.at(&act) {
+                p.c.field(x + 4, ry, w - 11, step, soft, soft, p.round);
+            }
+            let (ink, dim) = if on && front { (GROUND, GROUND) } else { (TOP, quiet) };
+            if !plain {
+                mark(p, e.icon, x + 9, ry + 3, if on && front { GROUND } else { TEXT });
+            }
+            let ty = ry + if plain { 0 } else { 4 };
+            let name = short(p, &e.name, end - x - 26);
+            p.c.text(x + 24, ty, &name, ink);
+            if date {
+                p.c.text(end + 6, ty, &crate::machine::when(e.when), dim);
+            }
+            if size {
+                let s = if e.dir { "--".into() } else { crate::files::size(e.size) };
+                p.c.right(sx - 4, ty, &s, dim);
+            }
+            if sort {
+                p.c.text(sx + 6, ty, crate::files::sort(e), dim);
+            }
+            p.hit((x, ry, w, step), act);
+        }
+        return bar(p, first, fit, n, top);
+    }
+    let (cols, step, top) = (across(w), if plain { 56 } else { 54 }, y + 7);
+    let fit = ((h - 7) / step).max(1) as usize;
+    let rows = n.div_ceil(cols as usize);
+    let first = see(f.at / cols as usize, fit, rows);
     let wide_one = w / cols;
     for (k, e) in f.all.iter().enumerate().skip(first * cols as usize).take(fit * cols as usize) {
         let (i, j) = (k as i32 % cols, k as i32 / cols - first as i32);
         let (cx, cy) = (x + i * wide_one + wide_one / 2, top + j * step);
         if p.at(&Act::Row(id, k)) && !plain {
-            p.c.field(cx - 21, cy - 4, 42, 38, if p.paper { LIFT } else { DEEP }, if p.paper { LIFT } else { DEEP }, p.round);
+            p.c.field(cx - 21, cy - 4, 42, 38, soft, soft, p.round);
         }
         p.c.icon(cx - 16, cy, &icon(e.icon), 1, p.paper);
-        let most = ((wide_one - 6) / 6) as usize;
-        let long = e.name.chars().count() > most;
-        let name: String = if long { e.name.chars().take(most - 2).chain("..".chars()).collect() } else { e.name.clone() };
+        let name = short(p, &e.name, wide_one - 6);
         let ww = p.c.wide(&name);
         let on = k == f.at;
-        if on && front {
-            p.c.field(cx - ww / 2 - 4, cy + 34, ww + 8, 11, SEL, SEL, p.round);
-        } else if on {
-            p.c.field(cx - ww / 2 - 4, cy + 34, ww + 8, 11, if p.paper { LIFT } else { DEEP }, if p.paper { LIFT } else { DEEP }, p.round);
+        if on {
+            let c = if front { SEL } else { soft };
+            p.c.field(cx - ww / 2 - 4, cy + 34, ww + 8, 11, c, c, p.round);
         }
         p.c.text(cx - ww / 2, cy + 36, &name, if on && front { GROUND } else { TOP });
         p.hit((x + i * wide_one, cy - 2, wide_one, step), Act::Row(id, k));
     }
-    if rows > fit {
-        let all = h - 24;
-        let (a, b) = (all * first as i32 / rows as i32, (all * fit as i32 / rows as i32).max(8));
-        p.c.rect(x + w - 4, y + 18 + a, 2, b, QUIET);
-    }
+    bar(p, first, fit, rows, top);
 }
 
 fn web(p: &mut Pen, w: &Win, t: &Page, alone: bool) {

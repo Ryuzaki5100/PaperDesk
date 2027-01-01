@@ -286,6 +286,7 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
                 ),
                 yes("web.ads", "Ads", "No: pages come sooner"),
                 number("web.zoom", "Size", "of pages, in percent", &[50, 67, 80, 100, 125, 150, 200]),
+                typed("web.extensions", "Extensions", "Firefox: as ublock-origin"),
                 typed("web.program", "Program", "nothing: what is found"),
             ]
         }

@@ -1,6 +1,7 @@
 //! Web pages in a window: a real browser (Chromium) runs without a screen of its own and sends what it draws; keys and
 //! the hand go back to it. One browser serves all web windows; it is started with the first and ends with the last.
-//! They talk over two pipes in the browser's own debugging language, so no port is open to anybody.
+//! They talk over two pipes in the browser's own debugging language, so no port is open to anybody. This is
+//! Chromium's language; a Firefox goes before it where there is one, see `fox.rs`.
 
 use crate::{
     canvas::Photo,
@@ -106,7 +107,7 @@ pub struct Look {
 
 /// Greys become the look's tones, as light or dark as they were; what has a colour of its own keeps it.
 #[derive(Clone)]
-struct Dye(Option<Box<[Rgb; 256]>>);
+pub struct Dye(Option<Box<[Rgb; 256]>>);
 impl Dye {
     fn new(l: &Look) -> Dye {
         if l.own {
@@ -143,7 +144,7 @@ impl Dye {
 }
 
 /// Who only counts and shows things for sale; pages come much sooner without them.
-const ADS: [&str; 22] = [
+pub const ADS: [&str; 22] = [
     "doubleclick.net", "googlesyndication.com", "googletagmanager.com", "googletagservices.com", "google-analytics.com", "googleadservices.com",
     "adservice.google.com", "amazon-adsystem.com", "adnxs.com", "criteo.com", "criteo.net", "taboola.com", "outbrain.com", "pubmatic.com",
     "rubiconproject.com", "scorecardresearch.com", "quantserve.com", "hotjar.com", "moatads.com", "adsrvr.org", "openx.net", "casalemedia.com",
@@ -154,12 +155,14 @@ pub fn program(c: &config::Web) -> Option<PathBuf> {
     if !c.program.is_empty() {
         return Some(PathBuf::from(&c.program)).filter(|p| is(p));
     }
-    let names = ["chromium", "chromium-browser", "google-chrome-stable", "google-chrome", "chrome-headless-shell"];
     let path = std::env::var_os("PATH").unwrap_or_default();
     let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
-    names
-        .iter()
-        .flat_map(|n| dirs.iter().map(move |d| d.join(n)))
+    let on = |names: &[&str]| names.iter().flat_map(|n| dirs.iter().map(move |d| d.join(n))).collect::<Vec<_>>();
+    on(&["firefox", "firefox-esr", "librewolf"])
+        .into_iter()
+        .chain(crate::fox::apps())
+        // without a Firefox a Chromium does it too, but takes no extensions
+        .chain(on(&["chromium", "chromium-browser", "google-chrome-stable", "google-chrome", "chrome-headless-shell"]))
         .chain(["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium"].map(PathBuf::from))
         .find(|p| is(p))
 }
@@ -179,10 +182,16 @@ fn pipe() -> std::io::Result<(File, File)> {
 }
 
 impl Browser {
-    pub fn start(program: &Path, ads: bool, heard: impl Fn(Ev) -> bool + Send + 'static) -> Result<Browser, String> {
+    /// `dark`: whether pages should be dark; nothing if they stay as they are.
+    pub fn start(program: &Path, c: &config::Web, dark: Option<bool>, heard: impl Fn(Ev) -> bool + Send + Sync + 'static) -> Result<Browser, String> {
         let say = |e: std::io::Error| format!("The browser does not start: {e}");
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let data = std::env::var_os("XDG_DATA_HOME").map_or(home.join(".local/share"), PathBuf::from).join("paperdesk/web");
+        let dye = Arc::new(Mutex::new(Dye(None)));
+        if crate::fox::is(program) {
+            let (child, to) = crate::fox::start(program, &data.with_file_name("firefox"), c, dark, dye.clone(), Arc::new(heard)).map_err(say)?;
+            return Ok(Browser { child: Some(child), to, ids: 0, asked: HashMap::new(), dye, look: None });
+        }
         std::fs::create_dir_all(&data).map_err(say)?;
         let ((r1, mut w1), (r2, w2)) = (pipe().map_err(say)?, pipe().map_err(say)?);
         let (a, b) = (r1.as_raw_fd(), w2.as_raw_fd());
@@ -205,7 +214,7 @@ impl Browser {
             "--disable-component-update",
             "--disable-sync",
         ])
-        .args((!ads).then(|| format!("--host-rules={}", ADS.map(|a| format!("MAP {a} ~NOTFOUND, MAP *.{a} ~NOTFOUND")).join(", "))))
+        .args((!c.ads).then(|| format!("--host-rules={}", ADS.map(|a| format!("MAP {a} ~NOTFOUND, MAP *.{a} ~NOTFOUND")).join(", "))))
         .arg(format!("--user-data-dir={}", data.display()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -229,7 +238,6 @@ impl Browser {
                 }
             }
         });
-        let dye = Arc::new(Mutex::new(Dye(None)));
         let with = dye.clone();
         std::thread::spawn(move || {
             let (mut r, mut b) = (BufReader::with_capacity(1 << 18, r2), vec![]);
@@ -237,7 +245,7 @@ impl Browser {
                 b.pop();
                 let v: Value = serde_json::from_slice(&b).unwrap_or_default();
                 b.clear();
-                let e = if v["method"] == "Page.screencastFrame" { picture(&v, &with).unwrap_or(Ev::Json(Value::Null)) } else { Ev::Json(v) };
+                let e = if v["method"] == "Page.screencastFrame" { frame(&v, &with).unwrap_or(Ev::Json(Value::Null)) } else { Ev::Json(v) };
                 if !heard(e) {
                     return;
                 }
@@ -560,11 +568,19 @@ impl Browser {
                     return vec![Wish::Tell("The page had stopped and is loaded again".into())];
                 }
             }
+            "Desk.tell" => return vec![Wish::Tell(text(&q["text"]))],
             "Page.downloadWillBegin" => return vec![Wish::Tell("Files are not loaded down from here".into())],
             _ => {}
         }
         vec![]
     }
+}
+
+static ENDING: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(vec![]);
+/// Before the desktop itself ends: no browser stays behind.
+pub fn ended() {
+    let all = ENDING.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default();
+    all.into_iter().for_each(|t| _ = t.join());
 }
 
 impl Drop for Browser {
@@ -582,20 +598,24 @@ impl Drop for Browser {
                 let _ = c.kill();
                 let _ = c.wait();
             };
-            std::thread::spawn(end);
+            if let Ok(mut all) = ENDING.lock() {
+                all.push(std::thread::spawn(end));
+            }
         }
     }
 }
 
-fn picture(v: &Value, dye: &Mutex<Dye>) -> Option<Ev> {
-    let d = BASE64_STANDARD.decode(v["params"]["data"].as_str()?).ok()?;
+fn frame(v: &Value, dye: &Mutex<Dye>) -> Option<Ev> {
+    picture(v["params"]["data"].as_str()?, v["sessionId"].as_str()?, v["params"]["sessionId"].as_i64()?, dye)
+}
+pub fn picture(data: &str, session: &str, ack: i64, dye: &Mutex<Dye>) -> Option<Ev> {
+    let d = BASE64_STANDARD.decode(data).ok()?;
     let i = image::load_from_memory(&d).ok()?.into_rgb8();
     let mut i = i;
     let dye = dye.lock().ok()?.clone();
     dye.on(&mut i);
     let (w, h) = (i.width() as i32, i.height() as i32);
-    let ack = v["params"]["sessionId"].as_i64()?;
-    Some(Ev::Frame { session: v["sessionId"].as_str()?.into(), ack, w, h, rgb: i.into_raw() })
+    Some(Ev::Frame { session: session.into(), ack, w, h, rgb: i.into_raw() })
 }
 
 /// What was typed in the address field: a place, or words to look for.

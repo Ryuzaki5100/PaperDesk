@@ -209,6 +209,8 @@ pub fn run() -> io::Result<()> {
             desk.let_go();
             if desk.quit {
                 let _ = std::fs::remove_file(&at);
+                drop(desk);
+                crate::web::ended();
                 return Ok(());
             }
         }

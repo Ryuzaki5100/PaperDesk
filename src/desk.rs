@@ -83,6 +83,12 @@ pub enum Act {
     Found(usize),
     /// 0 back, 1 forward, 2 again, 3 the address
     Web(u64, u8),
+    /// 0 back, 1 forward, 2 icons, 3 list
+    Folder(u64, u8),
+    /// a place at the side of a folder
+    Place(u64, usize),
+    /// a folder this one lies in
+    Crumb(u64, usize),
     Control(usize),
     Center,
     /// the dock beside its icons
@@ -199,6 +205,7 @@ pub struct Desk {
     browser: Option<Browser>,
     soft: Option<Instant>, // since when pages change so fast that half as fine will do
     painted: Instant,
+    wheeled: Instant,
     pub focus: Option<u64>, // the window that has the whole screen
     pub near: bool,         // the pointer is where a hidden dock comes out
     pub host: String,
@@ -261,6 +268,7 @@ impl Desk {
             browser: None,
             soft: None,
             painted: Instant::now(),
+            wheeled: Instant::now(),
             focus: None,
             near: false,
             host: host(),
@@ -538,13 +546,14 @@ impl Desk {
         let c = self.store.config.web.clone();
         let Some(program) = web::program(&c).filter(|_| self.geo.pixels) else {
             if self.geo.pixels {
-                self.tell("No Chromium found: the web as text");
+                self.tell("No Chromium or Firefox found: the web as text");
             }
             return self.open_shell(a, icon, &format!("w3m '{}'", to.replace('\'', "%27")));
         };
         if self.browser.is_none() {
             let tx = self.tx.clone();
-            match Browser::start(&program, c.ads, move |e| tx.send(Msg::Web(e)).is_ok()) {
+            let dark = (c.look != "own").then(|| !self.store.config.paper());
+            match Browser::start(&program, &c, dark, move |e| tx.send(Msg::Web(e)).is_ok()) {
                 Ok(b) => self.browser = Some(b),
                 Err(e) => return self.tell(e),
             }
@@ -559,7 +568,7 @@ impl Desk {
         });
     }
     fn open_files(&mut self, name: &str, icon: &str, dir: PathBuf) {
-        self.add(name, icon, self.geo.cells(300, 200), |_, _, _| Ok(Inside::Files(Box::new(Files::new(dir)))));
+        self.add(name, icon, self.geo.cells(400, 236), |_, _, _| Ok(Inside::Files(Box::new(Files::new(dir)))));
     }
     /// Enter, or two clicks, on something in a folder.
     fn open_entry(&mut self, i: usize) {
@@ -592,12 +601,16 @@ impl Desk {
         self.open_shell(&name, "editor", &format!("{editor} '{quoted}'"));
     }
     fn files_key(&mut self, i: usize, code: Code, mods: u8) {
-        let g = self.geo;
-        let across = crate::draw::across(self.wins[i].w * g.cw / g.p) as usize;
         let Inside::Files(f) = &mut self.wins[i].inside else { return };
         self.dirty = true;
-        let last = f.all.len().saturating_sub(1);
+        let (last, across) = (f.all.len().saturating_sub(1), f.across.get());
         match code {
+            Code::Left | Code::Right if mods == keys::ALT => f.turn(code == Code::Left),
+            Code::Char('[' | ']') if mods == keys::CTRL || mods == keys::CMD => f.turn(code == Code::Char('[')),
+            Code::Tab => {
+                let list = self.store.config.folders.view == "list";
+                self.set("folders.view", if list { "icons" } else { "list" }.into());
+            }
             Code::Left => f.at = f.at.saturating_sub(1),
             Code::Right => f.at = (f.at + 1).min(last),
             Code::Up if mods == 0 => f.at = f.at.checked_sub(across).unwrap_or(f.at),
@@ -1853,6 +1866,13 @@ impl Desk {
                 self.tap = (Instant::now(), p, if again { self.tap.2 % 3 + 1 } else { 1 });
                 self.dirty = true;
             }
+            if b & 64 != 0 {
+                // before the pictures come late: they would be taken for slow ones, sent sharp, and come later still
+                if self.wheeled.elapsed().as_millis() < 300 {
+                    self.soft = Some(Instant::now());
+                }
+                self.wheeled = Instant::now();
+            }
             let w = &self.wins[i];
             let (x, y, ..) = crate::draw::page(w, &self.geo, self.focus == Some(id));
             let at = (p.0 - x * self.geo.p, p.1 - y * self.geo.p);
@@ -2066,6 +2086,9 @@ impl Desk {
                 | Act::Tab(w, _)
                 | Act::Row(w, _)
                 | Act::Web(w, _)
+                | Act::Folder(w, _)
+                | Act::Place(w, _)
+                | Act::Crumb(w, _)
                 | Act::Step(w, ..),
             ) => Some(*w),
             _ => None,
@@ -2148,6 +2171,24 @@ impl Desk {
             }
             Some(Act::Dock(n)) if b & 3 == 2 => self.mode = Mode::Icon { n, at: 0 },
             Some(Act::Dock(n)) => self.held = Some(Held::Icon(n, Instant::now())),
+            Some(Act::Folder(_, what @ 2..)) => self.set("folders.view", if what == 3 { "list" } else { "icons" }.into()),
+            Some(Act::Folder(..) | Act::Place(..) | Act::Crumb(..)) => {
+                if let Some(Inside::Files(f)) = i.map(|i| &mut self.wins[i].inside) {
+                    let to = match act {
+                        Some(Act::Place(_, n)) => f.places.get(n).map(|p| p.to.clone()),
+                        Some(Act::Crumb(_, n)) => f.crumbs().get(n).map(|p| p.1.clone()),
+                        a => {
+                            f.turn(a == Some(Act::Folder(win.unwrap_or(0), 0)));
+                            None
+                        }
+                    };
+                    if let Some(to) = to {
+                        f.go(to);
+                    }
+                    let (n, i) = (f.name(), i.unwrap_or(0));
+                    self.wins[i].name = n;
+                }
+            }
             Some(Act::Web(_, what)) => {
                 if let (Some(i), Some(b)) = (i, &mut self.browser) {
                     if let Inside::Web(p) = &mut self.wins[i].inside {

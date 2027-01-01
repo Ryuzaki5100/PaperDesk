@@ -1,4 +1,4 @@
-{ lib, rustPlatform, makeWrapper, w3m }:
+{ lib, rustPlatform, makeWrapper, curl, w3m }:
 
 rustPlatform.buildRustPackage {
   pname = "paperdesk";
@@ -14,7 +14,7 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = [ makeWrapper ];
   # the web as text, for terminals without pictures; the machine's own comes first
   postInstall = ''
-    wrapProgram $out/bin/desk --suffix PATH : ${lib.makeBinPath [ w3m ]}
+    wrapProgram $out/bin/desk --suffix PATH : ${lib.makeBinPath [ curl w3m ]}
   '';
 
   meta = {

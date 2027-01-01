@@ -96,6 +96,19 @@ v = Eye(100, 30, home=HOME, desk=DESK); v.wait(1.5); check("a second terminal ta
 desk("stop"); v.wait(1); check("stopped", v.over and desk("status").stdout == "not running\n")
 log = open(HOME + "/s.log").read(); check("no complaints", not log); print(log[-2000:], end="")
 
+# the file window, in a home of its own
+H = HOME + "f"; os.makedirs(H + "/home/Documents/old/deep", exist_ok=True); open(H + "/home/Documents/paper 2.txt", "w").write("x" * 1500)
+t = Eye(120, 40, home=H, pixels=False, cell=(8, 16), desk=DESK, env={"SHELL": "/bin/sh", "HOME": H + "/home"}); t.wait(1)
+key("\0", .3); key("files\r", .5); check("the file window shows its places", has("Places") and has("Trash"))
+t.click(*at("Documents")); check("a place opens with a click", has("paper 2") and has("2 things"))
+key("\t", .4); check("as a list, with sizes", has("1.5 KB") and has("Folder"))
+t.click(*at("old")); t.click(*at("old")); check("two clicks go into a folder", has("deep") and gone("paper 2"))
+back = at("1 thing"); t.click(back[0] - 9, back[1]); check("the back button", has("paper 2"))
+t.click(back[0] - 6, back[1]); check("the forward button", has("deep") and gone("paper 2"))
+key("\x1b[1;3D", .3); check("back by key", has("paper 2")); key("\x1b[1;3C", .3); check("forward by key", has("deep"))
+n = max(y for y, l in enumerate(t.text().split("\n")) if "Home" in l); t.click(t.text().split("\n")[n].index("Home") + .5, n + .5); check("the path below leads out again", has("Documents") and gone("deep"))
+subprocess.run([DESK, "stop"], env={**ENV, "PAPERDESK_SOCKET": H + "/s"}); t.wait(.5)
+
 # with pixels: whatever moves comes to rest, and then nothing more is sent
 w = Eye(130, 44, (16, 32), home=HOME + "p", desk=DESK, env={"SHELL": "/bin/sh"}); w.wait(2.2)
 rest = w.image().tobytes()

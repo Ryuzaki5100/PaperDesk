@@ -8,7 +8,8 @@ keeps running when you leave.
 
 - Real shells in windows you can move, size, tile, hide and spread over four spaces
 - Two looks, **night** and **paper**, each with its own color, wallpaper, corners, letters, buttons and shadows
-- Menu bar, dock, search, control center, focus mode, files with a trash, web pages in the desktop's own colors
+- Menu bar, dock, search, control center, focus mode, web pages in the desktop's own colors
+- A file window with places at the side, back and forward, icons or a list, the path below, and a trash
 - Windows fly out of the dock and back into it, icons grow under the pointer, bars and menus are of frosted glass.
   Settings, Look, Glass and Settings, Windows, Animations turn that off
 - Right click or long press on an icon of the dock: its windows, its place, its settings
@@ -51,7 +52,7 @@ Alt+K shows all of them. Each can be changed there, and so can Alt itself.
   imports = [ inputs.paperdesk.homeManagerModules.default ];
   programs.paperdesk = {
     enable = true;
-    browser = pkgs.chromium;
+    browser = pkgs.firefox; # or none: the one that is installed
     settings.style = "night";
   };
 }
@@ -80,6 +81,25 @@ nix.settings = {
 ```
 
 Do not set `inputs.paperdesk.inputs.nixpkgs.follows`: with another nixpkgs it is another program, and Nix compiles it.
+
+## Web pages
+
+The web windows are a real browser without a screen of its own: the Firefox of the machine, or a Chromium or Chrome where
+there is no Firefox. It keeps its own profile in `~/.local/share/paperdesk`, apart from your usual one. Without either,
+pages come as text.
+
+Firefox takes extensions. Write their names, as they stand in the address at addons.mozilla.org, in Settings, Web,
+Extensions, or in the config, and open the next web window after all others are closed:
+
+```toml
+[web]
+extensions = "ublock-origin sponsorblock" # also paths of .xpi files, or of folders with some
+```
+
+Those that work by themselves are fine. A button or a little window of an extension cannot be shown here.
+
+In the file window Alt+left and Alt+right go back and forward, Alt+up goes out of a folder, and Tab changes between icons
+and the list.
 
 ## Your own theme and wallpaper
 

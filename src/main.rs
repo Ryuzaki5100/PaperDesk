@@ -9,6 +9,7 @@ mod config;
 mod desk;
 mod draw;
 mod files;
+mod fox;
 mod keys;
 mod machine;
 mod motion;

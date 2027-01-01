@@ -101,6 +101,18 @@ pub fn stamp() -> String {
     format!("{y}-{m:02}-{:02}T{:02}:{:02}:{:02}", t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
 }
 
+/// A day and a time, short; of other years the year.
+pub fn when(at: i64) -> String {
+    let of = |at: libc::time_t| unsafe {
+        let mut t: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&at, &mut t);
+        t
+    };
+    let (t, now) = (of(at as libc::time_t), of(unsafe { libc::time(std::ptr::null_mut()) }));
+    let m = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][t.tm_mon.clamp(0, 11) as usize];
+    if t.tm_year == now.tm_year { format!("{} {m} {:02}:{:02}", t.tm_mday, t.tm_hour, t.tm_min) } else { format!("{} {m} {}", t.tm_mday, t.tm_year + 1900) }
+}
+
 pub struct Every {
     last: Option<Instant>,
     ms: u128,

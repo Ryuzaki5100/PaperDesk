@@ -17,8 +17,8 @@ in {
     browser = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
       default = null;
-      example = lib.literalExpression "pkgs.chromium";
-      description = "The browser behind the web windows. Without one, a Chromium or Chrome that is on the PATH is used.";
+      example = lib.literalExpression "config.programs.firefox.finalPackage";
+      description = "The browser behind the web windows. Without one, a Firefox that is on the PATH is used, else a Chromium or Chrome.";
     };
     settings = lib.mkOption {
       type = toml.type;

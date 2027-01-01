@@ -91,8 +91,15 @@ pub struct Web {
     pub look: String,
     /// what follows one about and what is for sale
     pub ads: bool,
-    /// nothing: the Chromium or Chrome that is found
+    /// nothing: the Firefox that is found, else a Chromium or Chrome
     pub program: String,
+    /// for Firefox: names from addons.mozilla.org, or files, with spaces between them
+    pub extensions: String,
+}
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Folders {
+    /// icons or list
+    pub view: String,
 }
 /// A colour of one's own with a name: `core` is a lit dot, `glow` the light round it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -112,6 +119,7 @@ pub struct Config {
     pub shell: Shell,
     pub keys: Keys,
     pub web: Web,
+    pub folders: Folders,
     pub apps: BTreeMap<String, App>,
     pub themes: BTreeMap<String, Theme>,
 }
@@ -199,7 +207,9 @@ impl Default for Config {
                 look: "theme".into(),
                 ads: false,
                 program: "".into(),
+                extensions: "".into(),
             },
+            folders: Folders { view: "icons".into() },
             themes: BTreeMap::new(),
             // sorted by their id, which is the order in the dock
             apps: [
