@@ -69,6 +69,8 @@ pub struct Shell {
     pub colors: String,
     pub cursor: String,
     pub history: i64,
+    /// of the letters in new shells, in percent of the terminal's own
+    pub size: i64,
     pub copy: bool,
     pub wheel: i64,
     pub program: String,
@@ -203,6 +205,7 @@ impl Default for Config {
                 colors: "look".into(),
                 cursor: "block".into(),
                 history: 5000,
+                size: 100,
                 copy: true,
                 wheel: 3,
                 program: "".into(),

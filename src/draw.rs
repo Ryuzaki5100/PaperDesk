@@ -39,6 +39,34 @@ pub fn inner(w: &Win, g: &Geo) -> (i32, i32) {
     )
 }
 
+/// Is this shell in another size than the terminal's? Without pictures there is only that one.
+pub fn sized(t: &crate::shell::Shell, g: &Geo) -> bool {
+    g.pixels && t.size != 100
+}
+/// So many characters of a shell go into so many of the terminal's.
+pub fn fits(t: &crate::shell::Shell, g: &Geo, (cols, rows): (i32, i32)) -> (i32, i32) {
+    if !sized(t, g) {
+        return (cols, rows);
+    }
+    let (w, h) = crate::letters::cell((g.cw, g.ch), t.size);
+    (((cols * g.cw - g.p) / w).max(2), ((rows * g.ch - g.p) / h).max(1))
+}
+/// A shell whose letters we draw; its place is in the terminal's characters.
+fn letters(p: &mut Pen, t: &crate::shell::Shell, (x, y, w, h): R, front: bool) {
+    let g = p.g;
+    let up = |v: i32| (v + g.p - 1).div_euclid(g.p);
+    let (x0, y0) = (up(x * g.cw), up(y * g.ch));
+    let r = (x0, y0, (x + w) * g.cw / g.p - x0, (y + h) * g.ch / g.p - y0);
+    if p.c.still || r.2 <= 0 || r.3 <= 0 {
+        return;
+    }
+    let mut buf = Buffer::empty(Rect::new(0, 0, t.cols as u16, t.rows as u16));
+    let k = t.draw(&mut buf, 0, 0, t.cols, t.rows, &p.d.colors).filter(|_| front);
+    let (size, cell) = ((r.2 * g.p, r.3 * g.p), crate::letters::cell((g.cw, g.ch), t.size));
+    let photo = t.sheet.borrow_mut().draw(buf, cell, size, p.d.colors.bg, k);
+    p.c.photo(r, &photo, size);
+}
+
 /// So many icons stand side by side in a folder.
 pub fn across(w: i32) -> i32 {
     (w / 74).max(1)
@@ -593,6 +621,10 @@ fn focus(p: &mut Pen, w: &Win) -> Option<Cursor> {
     );
     p.hit(r, Act::Inside(w.id));
     match &w.inside {
+        Inside::Shell(t) if sized(t, &p.g) => {
+            letters(p, t, (0, 0, p.g.cols, p.g.rows), true);
+            return None;
+        }
         Inside::Shell(t) => return t.draw(&mut p.buf, 0, 0, p.g.cols, p.g.rows, &p.d.colors),
         Inside::Settings { tab, row, catching } => {
             let ww = r.2.min(340);
@@ -852,6 +884,10 @@ fn window(p: &mut Pen, w: &Win, front: bool) -> Option<Cursor> {
     match &w.inside {
         Inside::Shell(t) => {
             let (ix, iy) = inner(w, &g);
+            if sized(t, &g) {
+                letters(p, t, (ix, iy, w.w - 2, w.h - 3), front);
+                return None;
+            }
             let k = t.draw(&mut p.buf, ix, iy, w.w - 2, w.h - 3, &p.d.colors);
             if glass {
                 // the shell's own ground is left out, so that the pane is seen

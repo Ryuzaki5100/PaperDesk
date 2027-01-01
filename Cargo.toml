@@ -9,6 +9,7 @@ name = "desk"
 path = "src/main.rs"
 
 [dependencies]
+ab_glyph = "0.2"
 alacritty_terminal = "0.26.0"
 base64 = "0.23.1"
 flate2 = "1.2.0"

@@ -250,6 +250,7 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
                 "until a program says",
                 &[("block", "Block"), ("line", "Line"), ("low", "Low line")],
             ),
+            number("shell.size", "Text size", "of new shells, in percent", &crate::letters::SIZES),
             number(
                 "shell.history",
                 "History",

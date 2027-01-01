@@ -40,6 +40,7 @@ ssh -t my-pi desk
 | Alt+Shift+arrows | full, left half, right half, side by side |
 | Alt+X, Alt+Z | tiles, focus: only this window |
 | Alt+I, Alt+, | control center, settings |
+| Alt+=, Alt+-, Alt+0 | text in a shell (or a page) larger, smaller, as it was; also Ctrl and scroll |
 | Alt+1 to 4 | spaces |
 | Alt+Q | leave; it keeps running |
 

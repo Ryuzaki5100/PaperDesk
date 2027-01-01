@@ -459,9 +459,11 @@ impl Desk {
         for w in &mut self.wins {
             if let Inside::Shell(t) = &mut w.inside {
                 if self.focus == Some(w.id) {
+                    let (c, r) = crate::draw::fits(t, &self.geo, (c, r));
                     t.resize(c, r)
                 } else {
-                    t.resize(w.w - 2, w.h - 3)
+                    let (c, r) = crate::draw::fits(t, &self.geo, (w.w - 2, w.h - 3));
+                    t.resize(c, r)
                 }
             }
         }
@@ -625,7 +627,7 @@ impl Desk {
             return;
         };
         let wishes = t.heard(&b, &self.colors);
-        if self.geo.pixels {
+        if self.geo.pixels && t.size == 100 {
             self.written |= seen;
         } else {
             self.dirty |= seen;
@@ -1124,7 +1126,8 @@ impl Desk {
         win.y = y.clamp(2, rows - 2);
         win.off = (0, 0);
         if let Inside::Shell(t) = &mut win.inside {
-            t.resize(win.w - 2, win.h - 3);
+            let (c, r) = crate::draw::fits(t, &self.geo, (win.w - 2, win.h - 3));
+            t.resize(c, r);
         }
         self.dirty = true;
         let seen = !self.wins[i].hidden && self.wins[i].space == self.space;
@@ -1454,8 +1457,39 @@ impl Desk {
     }
 
     // commands ------------------------------------------------------------------------------------------------------
+    /// The text of a shell, or a page, larger, smaller, or as it was.
+    fn size(&mut self, i: usize, how: &str) {
+        let next = |now: i64| match how {
+            "larger" => crate::letters::step(now, true),
+            "smaller" => crate::letters::step(now, false),
+            _ => 100,
+        };
+        match &mut self.wins[i].inside {
+            Inside::Shell(_) if !self.geo.pixels => self.tell("Only where pictures can be shown"),
+            Inside::Shell(t) => {
+                t.size = next(t.size);
+                let (size, w) = (t.size, &self.wins[i]);
+                let (alone, place) = (self.focus == Some(w.id), (w.w - 2, w.h - 3));
+                let place = if alone { (self.geo.cols, self.geo.rows) } else { place };
+                if let Inside::Shell(t) = &mut self.wins[i].inside {
+                    let (c, r) = crate::draw::fits(t, &self.geo, place);
+                    t.resize(c, r);
+                }
+                self.tell(format!("Text {size}%"));
+            }
+            Inside::Web(_) => {
+                let size = next(self.store.config.web.zoom).clamp(50, 300);
+                self.set("web.zoom", size.into());
+                self.tell(format!("Pages {size}%"));
+            }
+            _ => self.tell("In a shell or on a page"),
+        }
+    }
     pub fn command(&mut self, id: &str) {
         self.dirty = true;
+        if let ("larger" | "smaller" | "plain", Some(i)) = (id, self.front()) {
+            return self.size(i, id);
+        }
         let front = self.front().map(|i| self.wins[i].id);
         match (id, front) {
             ("search", _) => {
@@ -1671,7 +1705,7 @@ impl Desk {
                 "Window",
                 cmd(&[
                     "new", "next", "full", "focus", "left", "right", "side", "tiles", "arrange",
-                    "hide", "close",
+                    "larger", "smaller", "plain", "hide", "close",
                 ]),
             ),
             ("Look", look),
@@ -1975,7 +2009,7 @@ impl Desk {
                     Inside::Shell(t) => {
                         t.key(code, mods);
                         self.written = true;
-                        self.dirty |= !self.geo.pixels;
+                        self.dirty |= !self.geo.pixels || t.size != 100;
                     }
                     Inside::Settings { .. } => self.settings_key(i, code, mods),
                     Inside::Machine => {}
@@ -2296,6 +2330,12 @@ impl Desk {
         } else {
             crate::draw::inner(&self.wins[i], &self.geo)
         };
+        if let Inside::Shell(t) = &self.wins[i].inside {
+            if crate::draw::sized(t, &self.geo) {
+                let (w, h) = crate::letters::cell((self.geo.cw, self.geo.ch), t.size);
+                return ((p.0 - x * self.geo.cw).div_euclid(w), (p.1 - y * self.geo.ch).div_euclid(h));
+            }
+        }
         (
             p.0.div_euclid(self.geo.cw) - x,
             p.1.div_euclid(self.geo.ch) - y,
@@ -2332,7 +2372,7 @@ impl Desk {
         if let Inside::Shell(t) = &mut self.wins[i].inside {
             let got = t.mouse(b, x, y, down, wheel);
             self.written |= b & 64 != 0 || t.selecting() || got.is_some();
-            self.dirty |= self.written && !self.geo.pixels;
+            self.dirty |= self.written && (!self.geo.pixels || t.size != 100);
             if let Some(t) = got.filter(|_| self.store.config.shell.copy) {
                 self.copy(&t);
                 self.tell("Copied");
@@ -2359,6 +2399,13 @@ impl Desk {
         let act = self.at(p);
         let (moves, wheel) = (b & 32 != 0, b & 64 != 0);
         if wheel {
+            // with Ctrl the text gets larger and smaller
+            let shell = |id: &u64| self.index(*id).filter(|i| matches!(self.wins[*i].inside, Inside::Shell(_)));
+            if let (Some(Act::Inside(id)), true) = (&act, b & 16 != 0 && b & 2 == 0) {
+                if let Some(i) = shell(id) {
+                    return self.size(i, if b & 1 == 0 { "larger" } else { "smaller" });
+                }
+            }
             match act {
                 Some(Act::App(id, _)) => {
                     if let Some(Inside::App(a)) = self.index(id).map(|i| &mut self.wins[i].inside) {

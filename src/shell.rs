@@ -3,6 +3,7 @@
 use crate::{
     config,
     keys::{self, Code},
+    letters::Sheet,
     screen::Cursor,
     theme::{self, Rgb},
 };
@@ -57,6 +58,10 @@ pub struct Shell {
     child: Box<dyn Child + Send + Sync>,
     pub cols: i32,
     pub rows: i32,
+    /// percent of the terminal's own letters
+    pub size: i64,
+    /// the letters, where they are drawn by us
+    pub sheet: RefCell<Sheet>,
     selecting: bool,
 }
 
@@ -156,6 +161,8 @@ impl Shell {
             child,
             cols,
             rows,
+            size: c.size,
+            sheet: Default::default(),
             selecting: false,
         })
     }

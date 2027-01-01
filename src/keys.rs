@@ -47,7 +47,7 @@ pub struct Command {
 const fn c(id: &'static str, name: &'static str, keys: &'static str) -> Command {
     Command { id, name, keys }
 }
-pub const COMMANDS: [Command; 30] = [
+pub const COMMANDS: [Command; 33] = [
     c("search", "Search", "ctrl+space"),
     c("menu", "Open the menu", "f10"),
     c("dock", "Go to the dock", "main+o"),
@@ -62,6 +62,9 @@ pub const COMMANDS: [Command; 30] = [
     c("left", "Left half", "main+shift+left"),
     c("right", "Right half", "main+shift+right"),
     c("tiles", "Tiles on or off", "main+x"),
+    c("larger", "Larger text", "main+="),
+    c("smaller", "Smaller text", "main+-"),
+    c("plain", "Text as it was", "main+0"),
     c("arrange", "Move with arrows", "main+g"),
     c("space1", "Space 1", "main+1"),
     c("space2", "Space 2", "main+2"),
@@ -158,6 +161,10 @@ pub fn same(code: Code, mods: u8, want: (Code, u8)) -> bool {
             let above = b")!@#$%^&*("[b as usize - 48] as char;
             return a == above && mods | SHIFT == want.1 || a == b && mods == want.1;
         }
+    }
+    // + lies over =, and some say so
+    if (code, want.0) == (Code::Char('+'), Code::Char('=')) {
+        return mods | SHIFT == want.1 | SHIFT;
     }
     code == want.0 && mods == want.1
 }

@@ -13,6 +13,7 @@ mod draw;
 mod files;
 mod fox;
 mod keys;
+mod letters;
 mod machine;
 mod motion;
 mod screen;
