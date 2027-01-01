@@ -29,7 +29,8 @@ pub fn get(s: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
 pub fn order(what: u8) -> io::Result<()> {
     let mut s = UnixStream::connect(crate::socket()?)
         .map_err(|_| io::Error::other("the desktop is not running"))?;
-    s.set_read_timeout(Some(Duration::from_secs(5)))?;
+    // to end takes a while when a browser has to put its things away
+    s.set_read_timeout(Some(Duration::from_secs(if what == b'Q' { 20 } else { 5 })))?;
     put(&mut s, what, &[])?;
     get(&mut s).map(|_| ())
 }
@@ -183,6 +184,8 @@ pub fn run(plain: bool) -> io::Result<()> {
         hello.extend(v.to_le_bytes());
     }
     hello.extend(can);
+    // where one sits, for the sound
+    hello.extend(std::env::var("SSH_CONNECTION").unwrap_or_default().bytes());
     put(&mut s, b'H', &hello)?;
     // the mouse with every move, in pixels where possible; keys told apart; pasted text marked
     say(b"\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[>1u");

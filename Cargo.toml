@@ -12,7 +12,7 @@ path = "src/main.rs"
 ab_glyph = "0.2"
 alacritty_terminal = "0.26.0"
 base64 = "0.23.1"
-flate2 = "1.2.0"
+flate2 = { version = "1.2.0", default-features = false, features = ["zlib-rs"] }
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 libc = "0.2.192"
 portable-pty = "0.9.0"

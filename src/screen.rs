@@ -46,11 +46,12 @@ impl Geo {
             (h * self.p + self.ch - 1) / self.ch,
         )
     }
+    /// The whole of it, in our pixels.
+    pub fn size(&self) -> (i32, i32) {
+        ((self.cols * self.cw + self.p - 1) / self.p, (self.rows * self.ch + self.p - 1) / self.p)
+    }
     pub fn canvas(&self) -> Canvas {
-        let (w, h) = (
-            (self.cols * self.cw + self.p - 1) / self.p,
-            (self.rows * self.ch + self.p - 1) / self.p,
-        );
+        let (w, h) = self.size();
         Canvas::new(w, h, (!self.pixels).then_some((self.cols, self.rows)))
     }
 }
@@ -76,6 +77,12 @@ pub struct Screen {
     shape: u8,
     ground: Option<Rgb>,
     png: bool,
+    /// how much one picture of the whole may weigh
+    pub budget: usize,
+    /// something is there only at half its size
+    pub rough: bool,
+    /// what a fine tile of a photo weighs, by experience
+    weight: f32,
 }
 
 impl Screen {
@@ -92,6 +99,9 @@ impl Screen {
             shape: 255,
             ground: None,
             png,
+            budget: usize::MAX,
+            rough: false,
+            weight: 3000.,
         }
     }
 
@@ -146,7 +156,12 @@ impl Screen {
     fn pictures(&mut self, c: &Canvas, pal: &Palette, lines: bool, soft: bool, out: &mut Vec<u8>) {
         let Geo { cols, rows, cw, ch, p, .. } = self.geo;
         let (mut jobs, mut places): (Vec<Job>, Vec<u8>) = (vec![], vec![]);
-        let mut n = 0;
+        // on a narrow way pictures come at half their size first, and are made fine bit by bit when nothing else is to do
+        let narrow = self.budget != usize::MAX;
+        let poor = self.budget < 20_000;
+        let mut left = self.budget as f32;
+        self.rough = false;
+        let mut all = Vec::with_capacity(self.tiles.len());
         for ty in (0..rows).step_by(TH as usize) {
             for tx in (0..cols).step_by(TW as usize) {
                 let (x0, y0) = (tx * cw, ty * ch);
@@ -156,7 +171,8 @@ impl Screen {
                 for y in y0 / p..=(y0 + h - 1) / p {
                     let row = &c.a[(y * c.w + x0 / p) as usize..=(y * c.w + (x0 + w - 1) / p) as usize];
                     photo |= row.iter().any(|l| *l >= PHOTO);
-                    only &= row.iter().all(|l| *l >= PHOTO); // our own drawing always comes sharp
+                    // letters and our own drawing always come sharp
+                    only &= row.iter().all(|l| *l >= PHOTO && c.photos[(*l - PHOTO) as usize].quick);
                     key.add(row);
                 }
                 if photo {
@@ -169,8 +185,25 @@ impl Screen {
                 };
                 // what the terminal has already comes sharp at no cost
                 let fine = name(false);
-                let half = photo && only && soft && w % 2 == 0 && h % 2 == 0 && !self.known.contains_key(&fine);
-                let key = if half { name(true) } else { fine };
+                let can = photo && only && w % 2 == 0 && h % 2 == 0 && !self.known.contains_key(&fine);
+                all.push(((tx, ty), (x0, y0, w, h), photo, can, fine, name(true)));
+            }
+        }
+        // a button that lights up, a few letters: that comes sharp at once; only when much moves, speed goes first
+        let fresh = all.iter().filter(|t| t.3).count();
+        let much = fresh * if poor { 12 } else { 3 } > self.tiles.len();
+        let soft = soft && much;
+        for (n, ((tx, ty), (x0, y0, w, h), photo, can, fine, coarse)) in all.into_iter().enumerate() {
+            {
+                let mut half = can && soft;
+                if can && !soft && narrow {
+                    // the coarse one is there already: now the fine one, as far as it goes
+                    let there = self.known.contains_key(&coarse);
+                    half = if there { left <= 0. } else { much };
+                    self.rough |= half;
+                    left -= if half { self.weight / 4. } else { self.weight };
+                }
+                let key = if half { coarse } else { fine };
                 let old = self.tiles[n];
                 let id = match self.known.get_mut(&key) {
                     Some(k) => {
@@ -185,7 +218,7 @@ impl Screen {
                         id
                     }
                 };
-                n += 1;
+                let n = n + 1;
                 if id != old {
                     let _ = write!(places, "\x1b[{};{}H\x1b_Ga=p,q=2,C=1,i={id},p={n},z={UNDER}", ty + 1, tx + 1);
                     if half {
@@ -200,11 +233,13 @@ impl Screen {
             }
         }
         let png = self.png;
+        let pack = if self.budget < 200_000 { 5 } else if narrow { 3 } else { 2 };
+        let (before, fine) = (out.len(), jobs.iter().filter(|j| j.photo && !j.half).count());
         // much to do is shared between the processor's cores
         let share = if jobs.len() > 8 { jobs.len().div_ceil(4) } else { jobs.len().max(1) };
         let make = |j: &[Job]| {
             let mut o = vec![];
-            j.iter().for_each(|j| send(&mut o, j, c, pal, lines, p, png));
+            j.iter().for_each(|j| send(&mut o, j, c, pal, lines, p, png, pack));
             o
         };
         if jobs.len() > 8 {
@@ -214,6 +249,9 @@ impl Screen {
             });
         } else {
             out.extend(make(&jobs));
+        }
+        if fine > 3 && fine == jobs.len() {
+            self.weight += ((out.len() - before) as f32 / fine as f32 - self.weight) * 0.3;
         }
         out.extend(places);
         if self.known.len() > KEEP + self.tiles.len() {
@@ -344,14 +382,39 @@ impl Key {
     }
 }
 
+/// The photo that fills a tile, if it is only one and lies there point for point.
+fn whole_photo(c: &Canvas, (x0, y0, w, h): (i32, i32, i32, i32), p: i32) -> Option<&crate::canvas::Photo> {
+    let l = c.a[(y0 / p * c.w + x0 / p) as usize];
+    let f = c.photos.get(l.checked_sub(PHOTO)? as usize)?;
+    let inside = f.show == (f.w, f.h) && x0 >= f.x * p && y0 >= f.y * p && x0 + w <= f.x * p + f.w && y0 + h <= f.y * p + f.h;
+    (inside && (y0 / p..=(y0 + h - 1) / p).all(|y| c.a[(y * c.w + x0 / p) as usize..=(y * c.w + (x0 + w - 1) / p) as usize].iter().all(|v| *v == l))).then_some(f)
+}
+
 /// One tile, packed. Where the terminal reads PNG: with a table of its colours as long as there are at most 256, which is
 /// the case for nearly everything but photos, and makes it several times shorter.
-fn send(out: &mut Vec<u8>, job: &Job, c: &Canvas, pal: &Palette, lines: bool, p: i32, png: bool) {
+fn send(out: &mut Vec<u8>, job: &Job, c: &Canvas, pal: &Palette, lines: bool, p: i32, png: bool, pack: u32) {
     let (id, (x0, y0, w, h)) = (job.id, job.r);
     let by = 1 + job.half as i32;
     let (tw, th) = ((w / by) as usize, (h / by) as usize);
     let mut rgb: Vec<u8> = Vec::with_capacity(tw * th * 3);
-    for y in (y0..y0 + h).step_by(by as usize) {
+    let plain = (!lines).then(|| whole_photo(c, job.r, p)).flatten();
+    if let Some(f) = plain {
+        // nothing but one photo as large as it is: its rows as they are
+        let row = f.w as usize * 3;
+        let from = |y: i32| (y - f.y * p) as usize * row + (x0 - f.x * p) as usize * 3;
+        for y in (y0..y0 + h).step_by(by as usize) {
+            let a = &f.rgb[from(y)..][..w as usize * 3];
+            if !job.half {
+                rgb.extend_from_slice(a);
+                continue;
+            }
+            let b = &f.rgb[from(y + 1)..][..w as usize * 3];
+            for (a, b) in a.as_chunks::<6>().0.iter().zip(b.as_chunks::<6>().0) {
+                rgb.extend_from_slice(&std::array::from_fn::<u8, 3, _>(|i| ((a[i] as u16 + a[i + 3] as u16 + b[i] as u16 + b[i + 3] as u16 + 2) / 4) as u8 & 0xF8));
+            }
+        }
+    }
+    for y in (y0..if plain.is_some() { y0 } else { y0 + h }).step_by(by as usize) {
         let dark = lines && !job.photo && (y % (2 * p)) >= p;
         if y > y0 && by == 1 && y % p != 0 && !job.photo && !lines {
             let from = rgb.len() - tw * 3; // the same row of ours once more
@@ -371,7 +434,7 @@ fn send(out: &mut Vec<u8>, job: &Job, c: &Canvas, pal: &Palette, lines: bool, p:
             rgb.extend_from_slice(&v);
         }
     }
-    let level = flate2::Compression::new(if job.photo { 1 } else { 2 });
+    let level = flate2::Compression::new(if job.photo && pack == 2 { 1 } else { pack });
     let mut z = flate2::write::ZlibEncoder::new(Vec::with_capacity(4096), level);
     let data = if png {
         let table = table(&rgb);
@@ -506,5 +569,47 @@ impl Pen {
         out.extend(c.symbol().as_bytes());
         // a wide sign may be drawn otherwise than counted: say the place again after anything but plain letters
         self.at = (c.symbol().len() == 1).then_some((x + 1, y));
+    }
+}
+
+#[cfg(test)]
+mod speed {
+    use super::*;
+    /// How long each step of a picture of a moving page takes. Only looked at by hand.
+    #[test]
+    #[ignore]
+    fn steps() {
+        let geo = Geo::new(140, 46, (16, 32), true);
+        let (w, h) = (1700usize, 950usize);
+        let page = |n: usize| -> Vec<u8> {
+            (0..w * h).flat_map(|i| {
+                let (x, y) = (i % w, i / w + n * 128);
+                let v = if (x / 3 * 7 + y / 3 * 13) % 11 < 3 && y / 20 % 2 == 0 { 220u8 } else { 18 };
+                [v, v / 2, v]
+            }).collect()
+        };
+        let pages: Vec<_> = (0..6).map(page).collect();
+        let mut pal: Palette = Default::default();
+        pal.iter_mut().enumerate().for_each(|(i, c)| *c = [i as u8 * 25; 3]);
+        let (mut lens, mut s) = (crate::lens::Lens::default(), Screen::new(geo, false));
+        s.frame(&geo.canvas(), Buffer::empty(Rect::new(0, 0, 140, 46)), &pal, false, false, None);
+        for soft in [false, true] {
+            let mut all = [0u128; 4];
+            let mut bytes = 0;
+            for v in &pages {
+                let t = std::time::Instant::now();
+                let seen = lens.look(v.clone(), w, h, true);
+                all[0] += t.elapsed().as_micros();
+                let t = std::time::Instant::now();
+                let mut c = geo.canvas();
+                let f = crate::canvas::Photo { w: w as i32, h: h as i32, rgb: seen.rgb, show: (w as i32, h as i32), quick: true, ..Default::default() };
+                c.photo((20, 40, w as i32 / geo.p, h as i32 / geo.p), &f, f.show);
+                all[1] += t.elapsed().as_micros();
+                let t = std::time::Instant::now();
+                bytes += s.frame(&c, Buffer::empty(Rect::new(0, 0, 140, 46)), &pal, false, soft, None).len();
+                all[2] += t.elapsed().as_micros();
+            }
+            println!("soft {soft}: comparing {} drawing {} packing {} us, {} KB", all[0] / 6, all[1] / 6, all[2] / 6, bytes / 6000);
+        }
     }
 }

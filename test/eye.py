@@ -12,13 +12,14 @@ QUAD = dict(zip("▘▝▀▖▌▞▛", range(1, 8)))
 
 
 class Eye:
-    def __init__(self, cols=140, rows=46, cell=(16, 32), pixels=True, desk="target/debug/desk", home="/tmp/eye", args=(), env={}):
+    def __init__(self, cols=140, rows=46, cell=(16, 32), pixels=True, desk="target/debug/desk", home="/tmp/eye", args=(), env={}, link=None):
         self.cols, self.rows, self.cell, self.pixels = cols, rows, cell, pixels
         self.grid = [[(" ", None, None, 0)] * cols for _ in range(rows)]
         self.x = self.y = 0; self.fg = self.bg = None; self.how = 0
         self.data = {}; self.img = {}; self.placed = {}; self.cur = None; self.show = False; self.shape = 0
         self.ground = (0, 0, 0); self.pend = b""; self.part = None; self.over = False
         self.bytes = self.frames = 0; self.said = []; self.acks = True; self.out = b""; self.delay = 0; self.due = []
+        env = {"PAPERDESK_SOUND_TO": "/dev/null", **env}  # quiet, unless a test wants to hear
         os.makedirs(home, exist_ok=True)
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
@@ -26,15 +27,47 @@ class Eye:
             os.environ.pop("PAPERDESK", None)
             time.sleep(.15)
             os.execv(desk, [desk, *args])
-        self.size(cols, rows)
+        self.tty = self.line = self.fd; self.size(cols, rows)
+        self.line, self.links = self.fd, link
+        if link: self._far(*link)
+
+    def _far(self, rate, lag, room=2 << 20):
+        """Between here and there lies a line: so many bytes a second, `lag` seconds one way, and `room` for what waits in it."""
+        import threading
+        (r1, w1), (r2, w2) = os.pipe(), os.pipe(); pty_, due, lock = self.fd, [], threading.Lock(); held = [0]
+        def come():  # from the program: one after the other, as fast as the line is
+            free = time.time()
+            while True:
+                while held[0] > room: time.sleep(.002)
+                try: d = os.read(pty_, 4096)
+                except OSError: d = b""
+                free = max(free, time.time()) + len(d) / rate
+                with lock: due.append((free + lag, d)); held[0] += len(d)
+                if not d: return
+        def give():
+            while True:
+                if not due: time.sleep(.001); continue
+                at, d = due[0]; time.sleep(max(0, at - time.time()))
+                with lock: due.pop(0); held[0] -= len(d)
+                if not d: os.close(w1); return
+                while d: d = d[os.write(w1, d):]
+        def go():  # to the program
+            q = []
+            while True:
+                if select.select([r2], [], [], max(0, q[0][0] - time.time()) if q else .05)[0]: q.append((time.time() + lag, os.read(r2, 1 << 16)))
+                while q and q[0][0] <= time.time():
+                    try: os.write(pty_, q.pop(0)[1])
+                    except OSError: return
+        for f in (come, give, go): threading.Thread(target=f, daemon=True).start()
+        self.fd, self.line = r1, w2
 
     def size(self, cols, rows):
         self.cols, self.rows = cols, rows
-        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, cols * self.cell[0], rows * self.cell[1]))
+        fcntl.ioctl(getattr(self, "tty", self.fd), termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, cols * self.cell[0], rows * self.cell[1]))
         self.grid = [(r + [(" ", None, None, 0)] * cols)[:cols] for r in (self.grid + [[] for _ in range(rows)])[:rows]]
 
     def send(self, s):
-        os.write(self.fd, s if isinstance(s, bytes) else s.encode())
+        os.write(self.line, s if isinstance(s, bytes) else s.encode())
 
     def wait(self, t=.3, until=None):
         end = time.time() + t

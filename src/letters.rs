@@ -34,6 +34,40 @@ fn fonts() -> &'static [FontRef<'static>; 2] {
     })
 }
 
+/// A letter that the desktop's own small font does not have, as five columns of dots. Strange signs become a small box.
+pub fn tiny(c: char) -> [u8; 5] {
+    thread_local!(static ALL: RefCell<HashMap<char, [u8; 5]>> = Default::default());
+    ALL.with(|a| {
+        *a.borrow_mut().entry(c).or_insert_with(|| {
+            let f = &fonts()[0];
+            let g = f.glyph_id(c);
+            let mut v = [0u8; 5];
+            if g.0 == 0 {
+                return if c.is_whitespace() || c.is_control() || c == '\u{200d}' || c == '\u{fe0f}' { v } else { [0x3C, 0x24, 0x24, 0x3C, 0] };
+            }
+            // drawn eight times finer, each dot then takes the mean of its field
+            let mut fine = vec![0f32; 5 * 8 * 8 * 8];
+            let g = g.with_scale_and_position(PxScale { x: 76., y: 76. }, ab_glyph::point(0., 56.));
+            if let Some(o) = f.outline_glyph(g) {
+                let b = o.px_bounds();
+                o.draw(|x, y, k| {
+                    let (x, y) = (x as i32 + b.min.x as i32, y as i32 + b.min.y as i32);
+                    if (0..40).contains(&x) && (0..64).contains(&y) {
+                        fine[(y * 40 + x) as usize] = k;
+                    }
+                });
+            }
+            for (i, col) in v.iter_mut().enumerate() {
+                for j in 0..8 {
+                    let sum: f32 = (0..64).map(|k| fine[(j * 8 + k / 8) * 40 + i * 8 + k % 8]).sum();
+                    *col |= ((sum > 24.) as u8) << j;
+                }
+            }
+            v
+        })
+    })
+}
+
 /// How much of every pixel of a character (one or two places wide) is ink.
 type Shape = Rc<Vec<u8>>;
 

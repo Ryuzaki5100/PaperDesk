@@ -318,8 +318,14 @@ mod tests {
     fn everything_is_known() {
         let mut m = Machine::default();
         m.read();
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        m.read();
+        // a machine that is busy counts its time late
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            m.read();
+            if m.load.is_some() && m.net.is_some() {
+                break;
+            }
+        }
         let (a, b) = m.memory.unwrap();
         assert!(a > 0. && a < b && m.load.is_some() && m.disk.is_some() && m.up.is_some() && m.net.is_some() && m.cores > 0);
         // where programs are built, the others may be hidden

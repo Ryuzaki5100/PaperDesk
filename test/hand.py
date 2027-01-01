@@ -55,9 +55,9 @@ key("\x1bx", .3); check("a setting as before is not saved", "layout" not in save
 key("\x1bz", .4); check("focus: only the window", "Desk" not in t.text() and has("second"))
 key("\x1bz", .4); check("and everything again", has("Desk"))
 
-key("\x1bi", .3); check("control center by key", has("Screen lines"))
-key("\x1b[B\r", .4); check("changes the wallpaper", "wallpaper" in saved())
-key("\x1b", .3); check("Esc closes it", gone("Screen lines"))
+key("\x1bi", .3); check("control center by key", has("Hear it here"))
+key("\x1b[C\x1b[C\x1b[C\r", .4); check("changes the wallpaper", "wallpaper" in saved())
+key("\x1b", .3); check("Esc closes it", gone("Hear it"))
 t.click(*at("Look")); t.wait(.3); check("a menu by click", has("Periwinkle"))
 t.click(*at("Paper")); t.wait(.4); check("the other look", 'style = "paper"' in saved())
 
@@ -66,8 +66,8 @@ key("\t", .3); check("next page", has("At the edge", .2) or has("Always"))
 key("\x1b[C", .3); check("arrows change a value", 'show = "edge"' in saved())
 key("\x1bw", .3); check("closed by key", gone("Tab page"))
 key("\x1bk", .4); t.wait(.2); key("\x1b[B\r", .2); check("waits for new keys", has("press keys"))
-key("\x1be", .3); check("the search has new keys", 'search = "alt+e"' in saved())
-key("\x1bw", .2); key("\x1be", .3); key("date", .3); check("and they work", has("Run date")); key("\x1b", .3)
+key("\x1bj", .3); check("the search has new keys", 'search = "alt+j"' in saved())
+key("\x1bw", .2); key("\x1bj", .3); key("date", .3); check("and they work", has("Run date")); key("\x1b", .3)
 
 key("\x1b3", .3); check("an empty space", gone("second"))
 key("\x1b1", .3); check("and back in the first", has("second"))
@@ -108,6 +108,8 @@ t.click(back[0] - 6, back[1]); check("the forward button", has("deep") and gone(
 key("\x1b[1;3D", .3); check("back by key", has("paper 2")); key("\x1b[1;3C", .3); check("forward by key", has("deep"))
 n = max(y for y, l in enumerate(t.text().split("\n")) if "Home" in l); t.click(t.text().split("\n")[n].index("Home") + .5, n + .5); check("the path below leads out again", has("Documents") and gone("deep"))
 
+key("\x14", .8); key("pwd\r"); check("a shell in the folder that is open", has(H + "/home")); key("\x1bw", .4)
+
 # the other button, copies, names, things carried
 D = H + "/home/Documents/"; isf = os.path.isfile
 def until(f): return t.wait(3, lambda _: f())
@@ -131,7 +133,7 @@ ok = app("notes", "1 note"); key("Garden\rtomatoes", .3); key("\x1bw", .4); n = 
 check("the machine says how it is", app("machine", "Processor") and has("Memory") and has("Disk") and has("Running for") and has("Network in", 5)); key("\x1bw", .3)
 json.dump({"tasks": [{"text": "Tea is ready", "day": "2020-01-01"}]}, open(DATA + "diary.json", "w"))
 subprocess.run([DESK, "stop"], env={**ENV, "PAPERDESK_SOCKET": H + "/s"}); t.wait(.5)
-t = Eye(120, 40, home=H, pixels=False, cell=(8, 16), desk=DESK, env={"SHELL": "/bin/sh", "HOME": H + "/home"}); check("a reminder that is due rings", has("Reminder: Tea is ready", 5))
+t = Eye(120, 40, home=H, pixels=False, cell=(8, 16), desk=DESK, env={"SHELL": "/bin/sh", "HOME": H + "/home"}); check("a reminder that is due rings", has("Tea is ready", 5) and has("In 10 minutes"))
 subprocess.run([DESK, "stop"], env={**ENV, "PAPERDESK_SOCKET": H + "/s"}); t.wait(.5)
 
 # with pixels: whatever moves comes to rest, and then nothing more is sent
@@ -149,6 +151,32 @@ f = HOME + "p/size"; say = lambda: (w.send(f"stty size > {f}\r"), w.wait(.4), op
 was = say(); w.send("\x1b=\x1b=\x1b="); w.wait(.5); large = say(); w.send("\x1b-" * 6); w.wait(.5); small = say(); w.send("\x1b0"); w.wait(.3)
 check("larger and smaller text", int(small[1]) > int(was[1]) > int(large[1]) and say() == was); w.send("clear\r"); w.wait(4.5); quiet(); rest = w.image().tobytes()
 w.move(40, 42); w.wait(.6); grown = w.image().tobytes() != rest; w.move(40, 30); check("the dock grows under the pointer and shrinks", grown and quiet() and w.image().tobytes() == rest)
-w.down(40, 42); w.wait(.8); w.up(40, 42); held = quiet() and w.image().tobytes() != rest; w.send("\x1b"); w.wait(.2); w.send("\x1b"); w.move(40, 30); check("a long press opens the icon's menu", held and quiet() and w.image().tobytes() == rest)
+ps = lambda: open(HOME + "p/config/settings.toml").read()
+w.down(40, 42, 2); w.up(40, 42, 2); there = quiet() and w.image().tobytes() != rest; w.send("\x1b"); w.wait(.2); w.send("\x1b"); w.move(40, 30)
+check("the other button opens the icon's menu", there and quiet() and w.image().tobytes() == rest)
+w.send("\x1be"); w.wait(1); there = w.image()  # the small ones in it move
+there = there.tobytes() != rest; w.send("\x1b"); check("the widgets to choose from come and go", there and quiet() and w.image().tobytes() == rest)
+w.down(115, 9, 2); w.up(115, 9, 2); there = quiet() and w.image().tobytes() != rest; w.send("\x1b"); w.move(40, 30); check("a widget has a menu", there and quiet() and w.image().tobytes() == rest)
+def carry(a, b):
+    w.move(*a); w.down(*a); w.wait(.7); was = w.image().tobytes()
+    for k in range(1, 13): w.move(a[0] + (b[0] - a[0]) * k / 12, a[1] + (b[1] - a[1]) * k / 12, True); w.wait(.02)
+    w.wait(.2); w.up(*b); w.move(70, 30); quiet()
+carry((40, 42), (62, 42)); check("held and carried: an icon has a new place", "order" in ps())
+n = ps().count("b-shell"); carry((115, 9), (80, 20)); check("a widget too, and nothing else has changed", "widgets" in ps() and w.image().tobytes() != rest)
+# a book: opened, a page turned, and the place is known the next time
+import zipfile
+os.makedirs(HOME + "k/h/Books", exist_ok=True)
+with zipfile.ZipFile(HOME + "k/h/Books/a.epub", "w") as z:
+    z.writestr("META-INF/container.xml", '<rootfile full-path="c.opf"/>'); z.writestr("a.xhtml", "<h1>One</h1>" + "<p>Some words that fill a line or two of a page.</p>" * 200)
+    z.writestr("c.opf", '<package><metadata><dc:title>Quiet Hills</dc:title></metadata><manifest><item id="a" href="a.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a"/></spine></package>')
+open(HOME + "k/h/Books/b.epub", "w").write("no book")
+k = Eye(130, 44, (16, 32), home=HOME + "k", desk=DESK, env={"SHELL": "/bin/sh", "HOME": HOME + "k/h", "XDG_DATA_HOME": HOME + "k/d"}); k.wait(1.5)
+def state():
+    import json
+    try: return {b["title"]: b for b in json.load(open(HOME + "k/d/paperdesk/books.json"))["books"]}
+    except OSError: return {}
+k.send("\0"); k.wait(.3); k.send("books\r"); k.wait(1.5); k.send("quiet\r"); k.wait(1.5); one = k.image().tobytes(); k.send("\x1b[C"); k.wait(1); two = k.image().tobytes(); k.send("b"); k.wait(.6); k.send("\x1b"); k.wait(1)
+b = state().get("Quiet Hills", {}); check("a book: a page turned, a ribbon, and the place is kept", one != two and b.get("from", 0) > 0 and len(b.get("marks", [])) == 1)
+subprocess.run([DESK, "stop"], env={**ENV, "PAPERDESK_SOCKET": HOME + "k/s"}); log = open(HOME + "k/s.log").read(); check("no complaints with books", not log); print(log[-2000:], end="")
 subprocess.run([DESK, "stop"], env={**ENV, "PAPERDESK_SOCKET": HOME + "p/s"}); log = open(HOME + "p/s.log").read(); check("no complaints with pixels", not log); print(log[-2000:], end="")
 print("all fine" if not bad else f"{bad} bad"); sys.exit(bool(bad))

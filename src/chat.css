@@ -1,0 +1,12 @@
+/* WhatsApp, beside dress.css */
+/* a phone reads the code only with a light edge round it */
+canvas[aria-label] { outline: 16px solid #fff; }
+:root, body, body.dark, .dark, .light, [data-theme] {
+  --app-background: GROUND !important; --background-default: GROUND !important; --WDS-surface-default: GROUND !important; --WDS-background-wash-plain: GROUND !important;
+  --WDS-accent: TEXT !important; --WDS-accent-deemphasized: DEEP !important; --WDS-accent-emphasized: TOP !important;
+  --WDS-content-default: TOP !important; --WDS-content-deemphasized: TEXT !important; --WDS-content-action-emphasized: TEXT !important;
+}
+[role=listitem], [role=row] { border-bottom: 1px solid QUIET !important; }
+[role=listitem]:hover, [role=row]:hover { background: DEEP !important; }
+footer, header { border-color: TEXT !important; }
+.message-in > div, .message-out > div { border: 2px solid QUIET; }

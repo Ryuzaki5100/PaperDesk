@@ -28,6 +28,9 @@ pub fn glyph(c: char) -> [u8; 5] {
         c => c,
     };
     let n = (c as usize).wrapping_sub(32);
+    if n >= 95 {
+        return crate::letters::tiny(c);
+    }
     let at = if n < 95 { n } else { 31 } * 11;
     std::array::from_fn(|i| hex(FONT[at + i * 2]) << 4 | hex(FONT[at + i * 2 + 1]))
 }
@@ -48,6 +51,9 @@ pub struct Photo {
     pub h: i32,
     pub show: (i32, i32), // over so many of the terminal's
     pub rgb: Arc<Vec<u8>>,
+    /// a film, a page, a window on its way: where much of it changes at once it may come at half its size. All else, and
+    /// letters above all, is always sharp
+    pub quick: bool,
 }
 impl Photo {
     #[inline]
@@ -71,6 +77,8 @@ pub struct Canvas {
     pub chars: Option<Chars>,
     /// Only letters in the terminal's own cells are new: whatever is drawn here is there already.
     pub still: bool,
+    /// where icons are, while a window is drawn on glass: they stay solid
+    pub solid: Vec<bool>,
 }
 
 const B4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
@@ -102,11 +110,12 @@ impl Canvas {
             a: vec![0; (w * h) as usize],
             chars,
             still: false,
+            solid: vec![],
         }
     }
     /// The same once more.
     pub fn twin(&self) -> Canvas {
-        Canvas { photos: self.photos.clone(), w: self.w, h: self.h, a: self.a.clone(), chars: None, still: false }
+        Canvas { photos: self.photos.clone(), w: self.w, h: self.h, a: self.a.clone(), chars: None, still: false, solid: vec![] }
     }
     pub fn copy(&mut self, o: &Canvas) {
         if self.still {
@@ -273,6 +282,14 @@ impl Canvas {
             self.photos.push(Photo { x, y, show, ..p.clone() });
         }
     }
+    /// The same, but only as much of it as lies in `c`.
+    pub fn photo_in(&mut self, (x, y, w, h): (i32, i32, i32, i32), c: (i32, i32, i32, i32), p: &Photo, show: (i32, i32)) {
+        let (x0, y0, x1, y1) = (x.max(c.0), y.max(c.1), (x + w).min(c.0 + c.2), (y + h).min(c.1 + c.3));
+        if x1 > x0 && y1 > y0 && !self.still && self.photos.len() < 200 {
+            self.rect(x0, y0, x1 - x0, y1 - y0, PHOTO + self.photos.len() as u8);
+            self.photos.push(Photo { x, y, show, ..p.clone() });
+        }
+    }
     /// The colour at one of the terminal's pixels.
     #[inline]
     pub fn color(&self, x: i32, y: i32, p: i32, pal: &Palette) -> Rgb {
@@ -334,10 +351,38 @@ impl Canvas {
                     continue;
                 };
                 for q in 0..k * k {
-                    self.dot(x + i * k + q % k, y + j * k + q / k, l);
+                    let (a, b) = (x + i * k + q % k, y + j * k + q / k);
+                    self.dot(a, b, l);
+                    if !self.solid.is_empty() && a >= 0 && b >= 0 && a < self.w && b < self.h {
+                        self.solid[(b * self.w + a) as usize] = true;
+                    }
                 }
             }
         }
+    }
+}
+
+impl Canvas {
+    /// One of the fine ones, `k` times as large; `p` is how many of the terminal's pixels one of ours has.
+    pub fn art(&mut self, x: i32, y: i32, g: &crate::icons::Art, k: i32, p: i32) {
+        if self.still || self.photos.len() >= 200 {
+            return;
+        }
+        let l = PHOTO + self.photos.len() as u8;
+        let (n, fine) = (crate::icons::N / 2, p * k > 1);
+        for j in 0..n * k {
+            for i in 0..n * k {
+                if g.on[(j / k * n + i / k) as usize] {
+                    let (a, b) = (x + i, y + j);
+                    self.dot(a, b, l);
+                    if !self.solid.is_empty() && a >= 0 && b >= 0 && a < self.w && b < self.h {
+                        self.solid[(b * self.w + a) as usize] = true;
+                    }
+                }
+            }
+        }
+        let (w, rgb) = if fine { (2 * n, g.fine.clone()) } else { (n, g.half.clone()) };
+        self.photos.push(Photo { x, y, w, h: w, show: (n * k * p, n * k * p), rgb, quick: false });
     }
 }
 
@@ -399,9 +444,9 @@ impl Icon {
 }
 
 #[cfg(test)]
-pub const ICONS: [&str; 24] = [
-    "files", "shell", "editor", "machine", "settings", "notes", "web", "keys", "chat", "music", "trash", "picture", "calendar",
-    "reminders", "film", "partly", "sun", "moon", "cloud", "fog", "rain", "snow", "storm", "ghost",
+pub const ICONS: [&str; 29] = [
+    "files", "shell", "editor", "machine", "settings", "notes", "web", "keys", "chat", "music", "books", "trash", "picture", "calendar",
+    "reminders", "film", "partly", "sun", "moon", "cloud", "fog", "rain", "snow", "storm", "ghost", "github", "spotify", "clock", "cat",
 ];
 
 pub fn icon(name: &str) -> Icon {
@@ -551,6 +596,40 @@ pub fn film(name: &str, step: Option<i32>) -> Icon {
                 g.r(27 - i, 25 - i, 1, 1 + i, 1);
             }
         }
+        "colors" => {
+            // a palette; its drops hop one after the other
+            g.each(|x, y| {
+                let d = (x / 1.08).hypot(y);
+                (d <= 13.5 && (x - 7.).hypot(y - 6.) > 3.6).then_some(if d > 12. { 2 } else { 3 })
+            });
+            for (i, (x, y)) in [(6, 15), (9, 8), (16, 5), (22, 9)].into_iter().enumerate() {
+                let up = if step.is_some() && n % 8 == i as i32 * 2 { 2 } else { 0 };
+                g.r(x, y - up, 4, 4, [1, 2, 1, 2][i]);
+                g.r(x + 1, y - up, 1, 1, 3);
+            }
+        }
+        "tiling" => {
+            // the line between them goes to and fro
+            let by = of(&[0, 1, 2, 3, 3, 2, 1, 0, -1, -2, -2, -1]);
+            g.r(2, 4, 28, 24, 2);
+            g.r(4, 6, 24, 20, 0);
+            g.r(5, 7, 10 + by, 18, 3);
+            g.r(17 + by, 7, 10 - by, 8, 2);
+            g.r(17 + by, 17, 10 - by, 8, 3);
+        }
+        "books" => {
+            let c = of(&[11, 8, 3, -3, -8, -11]);
+            g.r(3, 7, 12, 18, 3);
+            g.r(17, 7, 12, 18, 3);
+            g.r(15, 9, 2, 18, 1);
+            for j in (11..22).step_by(4) {
+                g.r(6, j, 7, 1, 1);
+                g.r(19, j, 7, 1, 1);
+            }
+            if step.is_some() {
+                g.r(if c > 0 { 17 } else { 15 + c }, 6, c.abs(), 18, 2);
+            }
+        }
         "music" => {
             let (a, b) = (of(&[0, -2, -3, -1, 0, 1]), of(&[0, 1, 0, -2, -3, -1]));
             g.r(10, 4 + a.min(b), 18, 4, 3);
@@ -558,6 +637,76 @@ pub fn film(name: &str, step: Option<i32>) -> Icon {
             g.r(25, 4 + b, 3, 17, 3);
             g.r(4, 21 + a, 9, 7, 2);
             g.r(19, 18 + b, 9, 7, 2);
+        }
+        "clock" => {
+            g.each(|x, y| (x.hypot(y) <= 14.).then_some(if x.hypot(y) > 12. { 2 } else { 3 }));
+            let (a, b) = (n as f32 * 0.5, n as f32 * 0.5 / 12. - 1.);
+            for (a, far, l) in [(a, 10., 0i8), (b, 6.5, 0)] {
+                g.each(|x, y| {
+                    let (u, v) = (x * a.sin() - y * a.cos(), x * a.cos() + y * a.sin());
+                    ((-1. ..far).contains(&u) && v.abs() < 1.1).then_some(l)
+                });
+            }
+        }
+        // it sleeps, and runs off when somebody comes
+        "cat" => {
+            if step.is_none() {
+                g.each(|x, y| ((x / 12.).powi(2) + ((y - 8.) / 6.).powi(2) <= 1.).then_some(3));
+                g.each(|x, y| ((x + 7.).hypot(y - 8.) <= 5.5).then_some(3));
+                for x in [4, 10] {
+                    g.r(x, 17, 2, 3, 3);
+                }
+                g.r(5, 24, 2, 1, 0);
+                g.r(9, 24, 2, 1, 0);
+                g.r(12, 29, 15, 2, 2);
+                for (x, y, k) in [(18, 12, 3), (22, 6, 4)] {
+                    for i in 0..k {
+                        g.r(x + i, y, 1, 1, 2);
+                        g.r(x + k - 1 - i, y + i, 1, 1, 2);
+                        g.r(x + i, y + k - 1, 1, 1, 2);
+                    }
+                }
+            } else {
+                let up = of(&[0, 1, 2, 1]);
+                g.r(7, 14 - up, 15, 8, 3);
+                g.r(19, 9 - up, 9, 9, 3);
+                g.r(19, 6 - up, 2, 3, 3);
+                g.r(26, 6 - up, 2, 3, 3);
+                g.r(22, 12 - up, 1, 2, 0);
+                g.r(26, 12 - up, 1, 2, 0);
+                for i in 0..5 {
+                    g.r(6 - i, 13 - up - of(&[i, i / 2, 0, i / 2]), 2, 2, 3);
+                }
+                for (i, x) in of(&[0, 1, 2, 3]).checked_rem(4).map_or([8, 11, 17, 20], |k| [[8, 11, 17, 20], [6, 13, 15, 22], [10, 9, 19, 18], [13, 6, 22, 15]][k as usize]).into_iter().enumerate() {
+                    g.r(x, 22 - up, 2, 5 + if (n + i as i32) % 2 == 0 { 1 } else { -1 }, 3);
+                }
+            }
+        }
+        // a tree of commits: one runs up along its branch
+        "github" => {
+            g.each(|x, y| (x.abs().max(y.abs()) <= 14. && x.abs() + y.abs() <= 25.).then_some(3));
+            g.r(10, 8, 2, 17, 0);
+            for (x, y) in [(20, 14), (19, 15), (18, 16), (17, 17), (15, 18), (13, 19), (12, 20)] {
+                g.r(x, y, 2, 2, 0);
+            }
+            g.r(20, 9, 2, 6, 0);
+            for (i, (x, y)) in [(11, 24), (11, 8), (21, 9)].into_iter().enumerate() {
+                let big = step.is_some() && (n / 2) % 4 == [0, 1, 2][i];
+                let k = 2 + big as i32;
+                g.r(x - k, y - k, 2 * k, 2 * k, 0);
+                g.r(x - 1, y - 1, 2, 2, if big { 3 } else { 2 });
+            }
+        }
+        // three waves in a round field
+        "spotify" => {
+            g.each(|x, y| (x.hypot(y) <= 14.5).then_some(3));
+            for (i, (y0, half)) in [(-5.5f32, 9.5f32), (0.5, 8.), (6., 6.)].into_iter().enumerate() {
+                let swing = if step.is_some() { (n as f32 * 0.7 + i as f32).sin() * 1.6 } else { 0. };
+                g.each(|x, y| {
+                    let c = y0 + (x + 3.).powi(2) * 0.022 + (x * 0.5 + n as f32 * 0.6).sin() * swing * 0.5;
+                    (x.abs() <= half && (y - c).abs() <= 1.3 && x.hypot(y) <= 14.5).then_some(0)
+                });
+            }
         }
         "calendar" => {
             g.r(3, 5, 26, 25, 3);
@@ -1033,6 +1182,18 @@ mod tests {
                 wallpaper(&mut Canvas::new(w, h, None), id, "HELLO", false);
                 wallpaper(&mut Canvas::new(w, h, None), id, "", true);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod font {
+    /// For `src/fonts/pixel.py`, which makes a font for web pages out of these.
+    #[test]
+    #[ignore]
+    fn font_dots() {
+        for c in (0x21..0x7f).chain(0xa1..0x180).chain(0x370..0x3ff).chain(0x400..0x460).chain([0x2013, 0x2014, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2026, 0x20ac, 0x20b9, 0x2190, 0x2192, 0x2713]).filter_map(char::from_u32) {
+            println!("dots {} {:?}", c as u32, super::glyph(c));
         }
     }
 }

@@ -7,6 +7,7 @@ use crate::{
     screen::{Geo, Screen},
 };
 use std::{
+    collections::VecDeque,
     io,
     os::unix::net::{UnixListener, UnixStream},
     sync::mpsc,
@@ -25,6 +26,8 @@ pub enum Msg {
     Done(Result<(String, String), String>, std::path::PathBuf),
     /// a picture is there
     Wake,
+    /// somebody pressed a button on the page with the sound
+    Hand(String),
 }
 
 struct Guest {
@@ -32,10 +35,7 @@ struct Guest {
     to: UnixStream,
     screen: Screen,
     reader: Reader,
-    /// pictures on their way
-    out: Vec<Instant>,
-    /// the shortest time a picture took, there and back
-    trip: Duration,
+    way: Way,
     /// what of the terminal is known
     cell: (i32, i32),
     pixels: bool,
@@ -46,6 +46,58 @@ struct Guest {
 /// more, or the window would fall behind the hand.
 fn ahead(there_and_back: Duration) -> usize {
     (there_and_back.as_millis() as usize / 12 + 1).clamp(2, 6)
+}
+
+/// The way to the terminal: how long it is, and how much goes through. Measured with every picture that arrives.
+struct Way {
+    /// what is on its way: since when, and how much
+    out: VecDeque<(Instant, usize)>,
+    /// there and back, the shortest of the last seconds: this spell and the one before
+    trip: [Duration; 2],
+    spell: Instant,
+    last: Instant,
+    /// bytes in a second
+    rate: f64,
+    answers: bool,
+}
+impl Way {
+    fn new() -> Way {
+        let (far, now) = (Duration::from_millis(100), Instant::now());
+        Way { out: VecDeque::new(), trip: [far; 2], spell: now, last: now, rate: 4e6, answers: false }
+    }
+    fn trip(&self) -> Duration {
+        self.trip[0].min(self.trip[1])
+    }
+    fn came(&mut self) {
+        let Some((t, n)) = self.out.pop_front() else { return };
+        let (now, took) = (Instant::now(), t.elapsed());
+        self.answers = true;
+        if self.spell.elapsed() > Duration::from_secs(6) {
+            self.spell = now;
+            self.trip = [took, self.trip[0]];
+        }
+        self.trip[0] = self.trip[0].min(took);
+        // it got its turn when it was there, or when the one before it was through
+        let begun = (t + self.trip()).max(self.last);
+        let busy = now.saturating_duration_since(begun).as_secs_f64();
+        if n > 6000 {
+            let rate = (n as f64 / busy.max(0.0005)).min(60e6);
+            self.rate += (rate - self.rate) * if rate < self.rate { 0.4 } else { 0.25 };
+        }
+        self.last = now;
+    }
+    /// May another picture go out? Never so many that they would wait for each other: the hand would be ahead of them.
+    fn free(&mut self) -> bool {
+        // a terminal that never says that a picture is there gets one every now and then all the same
+        let most = if self.answers { 6000 } else { 400 };
+        self.out.retain(|o| o.0.elapsed().as_millis() < most);
+        let under: usize = self.out.iter().map(|o| o.1).sum();
+        self.out.is_empty() || self.out.len() < ahead(self.trip()) && (under as f64) < self.rate * (self.trip().as_secs_f64() + 0.02)
+    }
+    /// So much may a picture weigh, as long as it can be finer later.
+    fn budget(&self) -> usize {
+        if self.rate > 7e6 { usize::MAX } else { ((self.rate * 0.05) as usize).max(10_000) }
+    }
 }
 
 pub fn run() -> io::Result<()> {
@@ -90,7 +142,7 @@ pub fn run() -> io::Result<()> {
         if desk.moving()
             || guest
                 .as_ref()
-                .is_some_and(|g| g.reader.waiting() || !g.out.is_empty())
+                .is_some_and(|g| g.reader.waiting() || !g.way.out.is_empty() || g.screen.rough)
             || desk.holding()
         {
             wait = wait.min(Duration::from_millis(12));
@@ -130,15 +182,15 @@ pub fn run() -> io::Result<()> {
                             let _ = t.send(Msg::Gone(id));
                         });
                         let geo = Geo::new(cols, rows, cell, pixels);
+                        desk.guest(&String::from_utf8_lossy(&d[10..]));
                         desk.resize(geo, fine, cell);
-                        let (reader, out) = (Reader::default(), vec![]);
+                        let reader = Reader::default();
                         guest = Some(Guest {
                             id,
                             to: s,
                             screen: Screen::new(geo, png),
                             reader,
-                            out,
-                            trip: Duration::from_millis(100),
+                            way: Way::new(),
                             cell,
                             pixels,
                             png,
@@ -153,13 +205,7 @@ pub fn run() -> io::Result<()> {
                         } else if k == b'I' {
                             for i in g.reader.read(&d) {
                                 match i {
-                                    In::Ack => {
-                                        if !g.out.is_empty() {
-                                            let t = g.out.remove(0).elapsed();
-                                            // it may grow again, slowly, when the way has changed
-                                            g.trip = t.min(g.trip + Duration::from_micros(200));
-                                        }
-                                    }
+                                    In::Ack => g.way.came(),
                                     In::Cell(w, h) => {
                                         if (w, h) != g.cell && w > 2 && h > 4 {
                                             g.cell = (w, h);
@@ -184,6 +230,7 @@ pub fn run() -> io::Result<()> {
                 Msg::Sky(r) => desk.heard_sky(r),
                 Msg::Done(r, at) => desk.done(r, at),
                 Msg::Wake => desk.woken(),
+                Msg::Hand(what) => desk.media_do(&what),
                 Msg::Quit(mut s) => {
                     desk.quit = true;
                     let _ = put(&mut s, b'!', &[]);
@@ -224,16 +271,18 @@ pub fn run() -> io::Result<()> {
             }
         }
         if let Some(g) = &mut guest {
-            // a terminal that never says that a picture is there gets one every now and then all the same
-            g.out.retain(|t| t.elapsed() < Duration::from_millis(400));
             // what only moves by itself needs no more than the eye sees
             let early = !desk.dirty && !desk.written && drawn.elapsed() < Duration::from_millis(9);
-            if !early && (desk.dirty || desk.written || desk.moving()) && g.out.len() < ahead(g.trip) {
+            // what was sent in haste is made fine when the way is free
+            let finer = g.screen.rough && g.way.out.is_empty();
+            if !early && (desk.dirty || desk.written || desk.moving() || finer) && g.way.free() {
                 drawn = Instant::now();
                 let extra = std::mem::take(&mut desk.say);
-                let frame = desk.frame(&mut g.screen);
-                g.out.push(Instant::now());
-                if put(&mut g.to, b'O', &[extra, frame].concat()).is_err() {
+                g.screen.budget = g.way.budget();
+                desk.dirty |= finer;
+                let all = [extra, desk.frame(&mut g.screen)].concat();
+                g.way.out.push_back((Instant::now(), all.len()));
+                if put(&mut g.to, b'O', &all).is_err() {
                     guest = None;
                     desk.let_go();
                 }

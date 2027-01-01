@@ -63,6 +63,10 @@ pub struct Shell {
     /// the letters, where they are drawn by us
     pub sheet: RefCell<Sheet>,
     selecting: bool,
+    begun: std::time::Instant,
+    /// a program of its own, no shell; and whether it has ended with a fault
+    one: bool,
+    pub over: bool,
 }
 
 fn options(c: &config::Shell) -> Config {
@@ -81,9 +85,35 @@ fn options(c: &config::Shell) -> Config {
     }
 }
 
+fn ours() -> std::path::PathBuf {
+    crate::apps::home().join("shell")
+}
+/// Writes the colours down for the programs in shells; those that run see that the file is new.
+pub fn colors(s: &theme::Shell, pal: &theme::Palette, paper: bool, whole: Option<theme::Scheme>) {
+    let hex = |c: theme::Rgb| format!("\"#{:02x}{:02x}{:02x}\"", c[0], c[1], c[2]);
+    let mut t = format!("return {{ paper = {paper}, bg = {}, fg = {}", hex(s.bg), hex(s.fg));
+    for (n, l) in [("quiet", theme::QUIET), ("text", theme::TEXT), ("top", theme::TOP), ("lift", theme::LIFT), ("deep", theme::DEEP), ("sel", theme::SEL), ("ground", theme::GROUND)] {
+        t += &format!(", {n} = {}", hex(pal[l as usize]));
+    }
+    if let Some(w) = whole {
+        t += &format!(", whole = true, orange = {}", hex(w.base[9]));
+    }
+    t += ", ansi = { ";
+    t += &s.ansi.iter().map(|c| hex(*c)).collect::<Vec<_>>().join(", ");
+    t += " } }\n";
+    let to = ours().join("colors.lua");
+    if std::fs::read_to_string(&to).is_ok_and(|o| o == t) {
+        return;
+    }
+    crate::kit::keep(&ours().join("nvim/plugin/paperdesk.lua"), include_bytes!("nvim_plugin.lua"));
+    crate::kit::keep(&ours().join("nvim/colors/paperdesk.lua"), include_bytes!("nvim.lua"));
+    crate::kit::keep(&to, t.as_bytes());
+}
+
 impl Shell {
     pub fn start(
         command: &str,
+        dir: Option<&std::path::Path>,
         c: &config::Shell,
         (cols, rows): (i32, i32),
         heard: impl Fn(Option<Vec<u8>>) -> bool + Send + 'static,
@@ -112,12 +142,18 @@ impl Shell {
             cmd = CommandBuilder::new("/bin/sh");
             cmd.args(["-c", command]);
         }
-        if let Some(h) = std::env::var_os("HOME") {
+        if let Some(h) = dir.map(|d| d.as_os_str().to_owned()).or_else(|| std::env::var_os("HOME")) {
             cmd.cwd(h);
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("PAPERDESK", "1");
+        if c.nvim {
+            // a folder of ours among those where nvim looks for what belongs to it
+            let old = std::env::var("XDG_CONFIG_DIRS").ok().filter(|d| !d.is_empty()).unwrap_or("/etc/xdg".into());
+            cmd.env("XDG_CONFIG_DIRS", format!("{}:{old}", ours().display()));
+            cmd.env("PAPERDESK_COLORS", ours().join("colors.lua"));
+        }
         for k in [
             "TMUX",
             "TERM_PROGRAM",
@@ -164,7 +200,28 @@ impl Shell {
             size: c.size,
             sheet: Default::default(),
             selecting: false,
+            begun: std::time::Instant::now(),
+            one: !command.is_empty(),
+            over: false,
         })
+    }
+    /// It is at its end. A program that failed right after its start says so, and its window stays until a key is pressed.
+    pub fn failed(&mut self, colors: &theme::Shell) -> bool {
+        if !self.one || self.over || self.begun.elapsed().as_secs() >= 5 {
+            return false;
+        }
+        let good = (0..20).find_map(|_| {
+            let s = self.child.try_wait().ok().flatten();
+            if s.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            s
+        });
+        self.over = good.is_some_and(|s| !s.success());
+        if self.over {
+            self.heard(b"\r\n\x1b[0m\r\nThis program ended right away. Any key closes the window.\r\n", colors);
+        }
+        self.over
     }
 
     pub fn setup(&mut self, c: &config::Shell) {

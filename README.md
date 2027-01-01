@@ -12,10 +12,22 @@ keeps running when you leave.
 - A file window with places at the side, back and forward, icons or a list, the path below, and a trash
 - Files can be copied, cut, pasted, renamed and carried to another folder, by key, by right click or by hand
 - Calendar, notes, reminders that ring, weather, a picture viewer and a film player
-- Widgets on the desktop: weather, calendar, reminders and the machine; a click opens the app
+- Widgets on the desktop: clock, weather, calendar, reminders, notes, music, a picture, GitHub, the machine and a pet.
+  Hold one and carry it elsewhere, right click it for its settings, right click the desktop or press Alt+E for more
+- **Books**: a shelf for EPUB files (in `~/Books`, or opened from Files), pages that turn, ribbons, marked words with notes,
+  search, six page themes, a daily goal, and free books from Project Gutenberg or any other OPDS catalogue.
+- **Music** from a folder, **Spotify**, **GitHub**, **WhatsApp**, **Claude** and **OpenCode**, all in the desktop's own look
+- A **store** where each of these can be got and removed, and where any website becomes an app of its own
+- A browser with tabs at the side, pinned tabs and spaces
+- Stage manager: one window in the middle, the others small at the side
+- Themes: nvim's and the base16 ones, and a window to make your own; icons follow the theme
+- Sound where you sit: what plays on the machine is heard on the iPad or laptop you came from, in a small page that
+  keeps playing in the background; small sounds for clicks and windows, with a volume of their own, or none
+- Nvim in a shell wears the desktop's colors and changes with them
 - Windows fly out of the dock and back into it, icons grow under the pointer, bars and menus are of frosted glass.
   Settings, Look, Glass and Settings, Windows, Animations turn that off
-- Right click or long press on an icon of the dock: its windows, its place, its settings
+- Right click on an icon of the dock: its windows, its place, its settings. Hold it and carry it to another place, out of
+  the dock, or from the search into it
 - Everything can be done with keys, and everything can be done with the mouse or a finger
 
 Terminals that know the Kitty graphics protocol (Ghostty, rootshell, Kitty, WezTerm) show the pixel pictures. All others
@@ -45,6 +57,50 @@ ssh -t my-pi desk
 | Alt+Q | leave; it keeps running |
 
 Alt+K shows all of them. Each can be changed there, and so can Alt itself.
+
+## Sound
+
+Through SSH a terminal carries no sound, so the desktop opens a small web page for it. Settings, Sound, "Where I sit", or
+the ear in the control center, then open the link that is copied, in the browser of the device in your hands, and press the button once. Only
+that device may open it, and the address has a key in it; if you came by a name such as `my-pi.local`, every device in
+the same network that has the key. Small sounds lie ready in the page and are heard at once; music
+and films come about half a second later (two seconds in Firefox), and films wait for their sound. It needs `ffmpeg`, and PipeWire on Linux for the
+sound of web pages.
+
+## The apps that need an account
+
+- **GitHub** uses `gh`: press "Sign in" in the app, or run `gh auth login`.
+- **Spotify** uses `spotify_player` and `librespot` (both come with the Nix package; without it the app fetches them through Nix when it is first opened) and needs a Premium account. Press
+  "Sign in"; Spotify's own page opens twice, in a web window or, on a Mac, in its browser.
+- **WhatsApp** shows a code that your phone reads, as on a computer.
+
+The desktop sees and keeps none of your passwords.
+
+- **Claude** and **OpenCode** use the programs `claude` and `opencode`. Sign in there once; the app has a button for it.
+
+## The store
+
+Get puts an app into the dock and the search, Remove (or a right click in the dock) takes it out again. What it has kept
+stays for the next time. Write the address of any website into the field above, and it becomes an app too, in the
+desktop's colors. In the config each app has `on` and `dock`:
+
+```toml
+[apps.d8-spotify]
+on = false
+```
+
+A website that needs more care gets its own files: `~/.config/paperdesk/web/<host>.css` and `.js` are laid over it.
+
+## Your own app
+
+`.claude/skills/paperdesk-app/SKILL.md` explains how an app for this desktop is made: the parts there are, how it should
+look and move, and how it stays fast.
+
+## Over a phone or a weak Wi-Fi
+
+The desktop measures how much goes through and never sends more than that. On a narrow way pictures come coarse first and
+are made fine when nothing else is to do; web pages move under your finger before the browser has drawn them. On a
+Raspberry Pi turn off the power saving of the Wi-Fi (`wifi.powersave=2` in NetworkManager): it makes every key wait.
 
 ## Install with Nix
 
@@ -99,8 +155,8 @@ trash; with Ctrl held they are copied. Nothing is ever written over: a second "a
 | F2, Delete | rename, to the trash |
 | letters | go to the name that begins so |
 
-Pictures and films open in their own windows. Films need ffmpeg, which the Nix package brings along. They have
-no sound: a terminal cannot carry any.
+Pictures and films open in their own windows. Films need ffmpeg, which the Nix package brings along. Their
+sound comes as all sound does, see above.
 
 ## Calendar, notes, reminders, weather
 
@@ -135,6 +191,30 @@ extensions = "ublock-origin sponsorblock" # also paths of .xpi files, or of fold
 
 Those that work by themselves are fine. A button or a little window of an extension cannot be shown here.
 
+### Tabs
+
+| | |
+|---|---|
+| Ctrl+T, Ctrl+W, Ctrl+Shift+T | new tab, close, bring the last one back |
+| Ctrl+Tab, Ctrl+PgUp, Ctrl+PgDn | another tab; with Shift the tab moves |
+| Ctrl+1 to 9 | that tab |
+| Ctrl+D | pin it |
+| Ctrl+E | next space |
+| Ctrl+B | the bar stays, or comes when the pointer is at the edge |
+| Ctrl+Shift+C | copy the address |
+
+Right click on a tab shows the rest. Settings, Web has the side, the width, what comes back after closing, and after how
+long a tab that nobody looks at rests.
+
+## Windows side by side, and the stage
+
+Settings, Windows, Stage manager (Alt+Shift+Z) keeps one window or group in the middle and the others small at the side: click
+one to change places, carry it into the middle to have both. The control center shows a button for it after a right
+click, Add. "Tiling" in the search opens a window in which one tries out and sets how tiles are cut, where a new one
+goes, and how wide the gaps are; in the config this is `[tiles]`. Windows that are not tiles open in the middle.
+
+## Files, keys
+
 In the file window Alt+left and Alt+right go back and forward, Alt+up goes out of a folder, and Tab changes between icons
 and the list.
 
@@ -152,7 +232,8 @@ wallpaper = "picture"
 picture = "~/pictures/sea.jpg"
 ```
 
-One color is enough too: Settings, Look, Color, "My own".
+One color is enough too. "Colors" in the search opens a window with all themes, and a picker to make one. Icons take the
+theme's colors; Settings, Look, Icons has them colorful or simple.
 
 ## Work on it
 

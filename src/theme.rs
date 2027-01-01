@@ -185,7 +185,69 @@ pub fn palette(paper: bool, (core, glow): Pair) -> Palette {
     }
 }
 
+/// A whole theme: sixteen colours in the order of base16, and the one that leads.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Scheme {
+    pub base: [Rgb; 16],
+    pub lead: Rgb,
+}
+impl Scheme {
+    /// "1d2021...": sixteen colours one after the other, and the leading one if it is not the blue of them
+    pub fn read(t: &str) -> Option<Scheme> {
+        let t: String = t.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+        let v: Vec<Rgb> = (0..t.len() / 6).filter_map(|i| hex(&t[i * 6..i * 6 + 6])).collect();
+        (v.len() >= 16).then(|| Scheme { base: std::array::from_fn(|i| v[i]), lead: v.get(16).copied().unwrap_or(v[13]) })
+    }
+    pub fn write(&self) -> String {
+        self.base.iter().chain([&self.lead]).map(|c| format!("{:02x}{:02x}{:02x}", c[0], c[1], c[2])).collect::<Vec<_>>().join(" ")
+    }
+    pub fn paper(&self) -> bool {
+        light(self.base[0]) > light(self.base[5])
+    }
+    /// The same said of a desktop that was worked out from one hue.
+    pub fn of(p: &Palette, s: &Shell) -> Scheme {
+        let (c, a) = (|i: u8| p[i as usize], &s.ansi);
+        let dark = light(c(GROUND)) < 0.5;
+        Scheme {
+            base: [c(GROUND), c(LIFT), c(DEEP), c(QUIET), mix(c(QUIET), c(TOP), 0.5), mix(c(QUIET), c(TOP), 0.85), c(TOP), if dark { [255; 3] } else { [0; 3] }, a[1], mix(a[1], a[3], 0.5), a[3], a[2], a[6], a[4], a[5], a[13]],
+            lead: c(TEXT),
+        }
+    }
+}
+/// All that are brought along: id, name, colours.
+pub fn schemes() -> &'static [(&'static str, &'static str, Scheme)] {
+    static ALL: std::sync::OnceLock<Vec<(&str, &str, Scheme)>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        include_str!("themes.txt").lines().filter(|l| !l.starts_with('#')).filter_map(|l| {
+            let mut v = l.split('|');
+            Some((v.next()?, v.next()?, Scheme::read(v.next()?)?))
+        }).collect()
+    })
+}
+/// The theme's own colours where they can be read, and a little stronger where not.
+pub fn worn(s: &Scheme) -> Palette {
+    let b = &s.base;
+    let paper = s.paper();
+    let end = if paper { [0; 3] } else { [255; 3] };
+    let ground = b[0];
+    // some have the same colour twice
+    let fits = |c: Rgb, from: Rgb, most: f32| (1.06..most).contains(&contrast(c, from));
+    let lift = if fits(b[1], ground, 1.9) { b[1] } else { mix(ground, b[5], 0.09) };
+    let deep = if fits(b[2], lift, 2.6) { b[2] } else { mix(lift, s.lead, 0.22) };
+    let low = if contrast(lift, end) < contrast(ground, end) { lift } else { ground };
+    let quiet = reach(reach(b[3], b[5], low, 4.5), end, low, 4.5);
+    let text = reach(s.lead, end, low, 5.5);
+    let top = reach(if contrast(b[6], ground) > contrast(b[5], ground) { b[6] } else { b[5] }, end, low, 9.);
+    [ground, quiet, text, top, lift, deep, ground, reach(s.lead, end, ground, 6.), if paper { mix(b[5], end, 0.5) } else { mix(ground, [0; 3], 0.6) }, mix(ground, lift, 0.5)]
+}
+pub fn inside(s: &Scheme) -> Shell {
+    let b = &s.base;
+    let n = [0, 8, 11, 10, 13, 14, 12, 5, 3, 8, 11, 10, 13, 14, 12, 7];
+    Shell { fg: b[5], bg: b[0], ansi: n.map(|i| b[i]), select: b[2] }
+}
+
 /// What a shell writes in: its sixteen colours, its letters and its ground.
+#[derive(Clone, PartialEq)]
 pub struct Shell {
     pub fg: Rgb,
     pub bg: Rgb,
@@ -257,6 +319,21 @@ pub fn shell(kind: &str, paper: bool, p: &Palette) -> Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn whole_themes() {
+        assert!(schemes().len() > 300);
+        for (id, _, s) in schemes() {
+            let p = worn(s);
+            let c = |a: u8, b: u8| contrast(p[a as usize], p[b as usize]);
+            // one or two have a ground in the middle, on which nothing reaches more
+            let most = contrast(p[0], [0; 3]).max(contrast(p[0], [255; 3]));
+            assert!(c(QUIET, GROUND) >= 4.4_f32.min(most * 0.8), "{id} quiet {}", c(QUIET, GROUND));
+            assert!(c(TEXT, GROUND) >= 5.4_f32.min(most * 0.8), "{id} text {}", c(TEXT, GROUND));
+            assert!(c(TOP, GROUND) >= 8.9_f32.min(most * 0.8), "{id} top {}", c(TOP, GROUND));
+            assert!(c(GROUND, SEL) >= 5.9_f32.min(most * 0.8), "{id} chosen {}", c(GROUND, SEL));
+            assert_eq!(Scheme::read(&s.write()), Some(*s));
+        }
+    }
     #[test]
     fn own_colours_are_readable_too() {
         for c in [

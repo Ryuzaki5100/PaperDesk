@@ -6,6 +6,7 @@ use crate::{
     draw::{entry, short, tool, tools, Pen, TOOLS},
     keys::{Code, ALT, CMD, CTRL, SHIFT},
     motion::{out, over, R},
+    sound::{cue, Cue},
     theme::*,
 };
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,13 @@ use std::{
 pub enum Say {
     Tell(String),
     Set(&'static str, String),
+    /// a page in a web window
+    Web(String),
+    /// name and command of a shell
+    Shell(String, String),
+    Copy(String),
+    /// anything else
+    Do(Box<dyn FnOnce(&mut crate::desk::Desk)>),
 }
 /// What a small program wants from the desktop.
 pub type Reply = Option<Say>;
@@ -32,11 +40,21 @@ pub trait App {
     fn key(&mut self, c: Code, m: u8) -> Reply;
     /// `n` is what was given with the place that was hit, `at` where, in the canvas's pixels.
     fn click(&mut self, n: usize, at: (i32, i32), twice: bool) -> Reply;
+    /// The hand goes on after a click on `n`, and is lifted in the end.
+    fn drag(&mut self, _n: usize, _at: (i32, i32), _done: bool) -> Reply {
+        None
+    }
     fn wheel(&mut self, _down: bool) {}
+    /// A file that was opened elsewhere and is for this one.
+    fn take(&mut self, _p: &Path) {}
     fn paste(&mut self, _t: &str) {}
     /// Twice a second. Is there something new to see?
     fn tick(&mut self) -> bool {
         false
+    }
+    /// After `tick`: something to say that nobody clicked for.
+    fn news(&mut self) -> Reply {
+        None
     }
     /// What the window is called, if that changes.
     fn name(&self) -> Option<String> {
@@ -50,9 +68,22 @@ pub trait App {
     fn loops(&self) -> bool {
         false
     }
+    /// It moves for as long as it can be seen, also when no hand is near.
+    fn dances(&self) -> bool {
+        false
+    }
+    /// What it plays, for the control center; and what that wants of it.
+    fn media(&self) -> Option<crate::desk::Media> {
+        None
+    }
+    fn steer(&mut self, _what: &str, _to: f64) {}
     /// It plays: pictures may come less fine.
     fn plays(&self) -> bool {
         false
+    }
+    /// Twice: it was clicked with the other button.
+    fn other(&mut self, _n: usize, _at: (i32, i32)) -> Reply {
+        None
     }
     fn least(&self) -> (i32, i32) {
         (170, 110)
@@ -105,6 +136,9 @@ pub struct Diary {
     at: PathBuf,
     #[serde(skip)]
     pub trouble: Option<String>,
+    /// what rang last
+    #[serde(skip)]
+    rung: Option<String>,
 }
 pub type Book = Rc<RefCell<Diary>>;
 
@@ -150,17 +184,32 @@ impl Diary {
         v
     }
     fn add_event(&mut self, t: &str, day: i64) -> Reply {
+        cue(Cue::Came);
         let (text, d, m) = days::read(t, days::now());
         // the day that is open, unless another one was said
         self.events.push(Event { day: days::iso(d.unwrap_or(day)), time: m.map_or(String::new(), |m| days::clock(m, "24")), text, told: false });
         self.save()
     }
     fn add_task(&mut self, t: &str) -> Reply {
+        cue(Cue::Came);
         let now = days::now();
         let (text, d, m) = days::read(t, now);
         // a time alone: today, or tomorrow if it is past
         let d = d.or(m.map(|m| now.0 + (m <= now.1) as i64));
         self.tasks.push(Task { text, day: d.map_or(String::new(), days::iso), time: m.map_or(String::new(), |m| days::clock(m, "24")), ..Default::default() });
+        self.save()
+    }
+    /// The one that rang last is done, or comes again a little later.
+    pub fn answer(&mut self, done: bool) -> Reply {
+        let text = self.rung.take()?;
+        let t = self.tasks.iter_mut().rev().find(|t| t.told && !t.done && t.text == text)?;
+        if done {
+            t.done = true;
+        } else {
+            let (day, min) = days::now();
+            let m = min + 10;
+            (t.day, t.time, t.told) = (days::iso(day + (m / 1440) as i64), days::clock(m % 1440, "24"), false);
+        }
         self.save()
     }
     /// What has come due since the last time.
@@ -171,6 +220,7 @@ impl Diary {
         for t in self.tasks.iter_mut().filter(|t| !t.done && !t.told) {
             if past(&t.day, &t.time, 0) {
                 t.told = true;
+                self.rung = Some(t.text.clone());
                 out.push(format!("Reminder: {}", t.text));
             }
         }
@@ -207,6 +257,7 @@ impl Calendar {
         Calendar { book, day: days::now().0, text: String::new(), pick: None, turned: (now, true), chosen: now, wrote: None }
     }
     fn to(&mut self, day: i64) {
+        cue(Cue::Tick);
         if day == self.day {
             return;
         }
@@ -217,6 +268,7 @@ impl Calendar {
     }
     /// The one before or after among the events of the day.
     fn next(&mut self, by: i32) {
+        cue(Cue::Paper);
         let on = self.book.borrow().on(self.day);
         let at = self.pick.and_then(|p| on.iter().position(|i| *i == p));
         self.pick = match at {
@@ -441,6 +493,7 @@ impl Reminders {
         }
     }
     fn turn(&mut self, i: usize) -> Reply {
+        cue(if self.book.borrow().tasks.get(i).is_some_and(|t| t.done) { Cue::Off } else { Cue::On });
         self.ticked = Some((i, self.order(), Instant::now()));
         let mut b = self.book.borrow_mut();
         let t = b.tasks.get_mut(i)?;
@@ -448,6 +501,7 @@ impl Reminders {
         b.save()
     }
     fn away(&mut self, i: usize) -> Reply {
+        cue(Cue::Paper);
         self.ticked = None;
         let mut b = self.book.borrow_mut();
         if i < b.tasks.len() {
@@ -502,6 +556,10 @@ impl App for Reminders {
         }
         let fit = ((y + h - top) / step).max(1) as usize;
         let first = (self.at + 1).saturating_sub(fit);
+        if self.at < order.len() && p.part(self.born, 1., 0.) >= 1. {
+            let line = if front { p.line() } else { soft };
+            p.slab((id, "task"), (x + 5, top + (self.at - first) as i32 * step, w - 10, step - 1), soft, line);
+        }
         for (k, i) in order.iter().enumerate().skip(first).take(fit) {
             let (t, ry) = (&b.tasks[*i], top + (k - first) as i32 * step);
             let on = k == self.at;
@@ -514,8 +572,8 @@ impl App for Reminders {
             let (x, w) = (x, w);
             let x0 = x;
             let x = x + ((1. - over(come)) * 36.) as i32;
-            if on || p.over(id, 1000 + k) {
-                p.c.field(x0 + 5, ry, w - 10, step - 1, soft, if on && front { p.line() } else { soft }, p.round);
+            if !on && p.over(id, 1000 + k) {
+                p.c.field(x0 + 5, ry, w - 10, step - 1, soft, soft, p.round);
             }
             let since = self.ticked.as_ref().filter(|v| v.0 == *i).map(|v| v.2);
             let strike = since.map_or(1., |v| out(p.part(v, 320., 60.)));
@@ -647,6 +705,7 @@ impl Notes {
         n
     }
     fn fresh(&mut self) {
+        cue(Cue::Pop);
         self.leave();
         let name = crate::machine::stamp().replace(':', "-");
         let free = |i: &usize| !self.dir.join(format!("{name}-{i}.md")).exists() && !self.all.iter().any(|n| n.at.ends_with(format!("{name}-{i}.md")));
@@ -655,6 +714,7 @@ impl Notes {
         self.show(0);
     }
     fn show(&mut self, i: usize) {
+        cue(Cue::Slide);
         (self.at, self.cur, self.goal) = (i.min(self.all.len().saturating_sub(1)), (0, 0), None);
         self.top.set(0);
         (self.opened, self.typed) = (Instant::now(), None);
@@ -680,6 +740,7 @@ impl Notes {
         })
     }
     fn away(&mut self) -> Reply {
+        cue(Cue::Paper);
         if self.at >= self.all.len() {
             return None;
         }
@@ -815,11 +876,15 @@ impl App for Notes {
         let step = if plain { 24 } else { 27 };
         let fit = ((h - 4) / step).max(1) as usize;
         let first = (self.at + 1).saturating_sub(fit);
+        if !self.all.is_empty() {
+            let line = p.line();
+            p.slab((id, "note"), (x + 4, y + if plain { 0 } else { 3 } + (self.at - first) as i32 * step, side - 9, step - 1), soft, line);
+        }
         for (k, n) in self.all.iter().enumerate().skip(first).take(fit) {
             let ry = y + if plain { 0 } else { 3 } + (k - first) as i32 * step;
             let on = k == self.at;
-            if on || p.over(id, 1000 + k) {
-                p.c.field(x + 4, ry, side - 9, step - 1, soft, if on { p.line() } else { soft }, p.round);
+            if !on && p.over(id, 1000 + k) {
+                p.c.field(x + 4, ry, side - 9, step - 1, soft, soft, p.round);
             }
             let t = short(p, &n.title(), side - 20);
             p.c.text(x + 10, ry + if plain { 0 } else { 5 }, &t, TOP);

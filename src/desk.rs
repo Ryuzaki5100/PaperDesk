@@ -3,10 +3,15 @@
 //! A window has its place in characters, and while it is pushed about also in the terminal's pixels (`off`): its frame
 //! follows the hand exactly, the letters inside go along in steps of a character. Let go, it slides onto the grid.
 
+use crate::tiles::{Node, Side};
 use crate::{
+    tabs::Rack,
     apps::{self, App, Book, Calendar, Diary, Notes, Reminders, Say},
+    kit::Pics,
+    music::{self, Deck, Decks, Music},
+    sound::{self, cue, Cue},
     canvas::Canvas,
-    config::Store,
+    config::{Store, Tile, Widget},
     files::{self, Files},
     keys::{self, Code, In, COMMANDS},
     machine::{Every, Machine},
@@ -16,11 +21,11 @@ use crate::{
     settings::{self, Kind},
     shell::{Shell, Wish},
     sky::{Above, Weather},
-    theme::{self, Palette},
+    theme::{self, Palette, GROUND, TEXT, TOP},
     viewer::{self, Film, Picture},
     web::{self, Browser, Ev, Page},
 };
-use std::{path::PathBuf, sync::mpsc::SyncSender, sync::Arc, time::Instant};
+use std::{cell::RefCell, collections::HashMap, path::PathBuf, sync::mpsc::SyncSender, sync::Arc, time::Instant};
 
 pub enum Inside {
     Shell(Box<Shell>),
@@ -46,7 +51,13 @@ pub struct Win {
     pub h: i32,
     pub off: (i32, i32),
     pub slot: u64, // its turn among the tiles
+    /// it floats above the tiles
+    pub loose: bool,
     pub space: usize,
+    /// the tabs of a web window
+    pub rack: Option<Box<Rack>>,
+    /// with which others it stands on the stage
+    pub wing: u64,
     pub hidden: bool,
     pub before: Option<(i32, i32, i32, i32)>, // its place before it was made large
     /// Where it was before the screen got too small for it, and where it had to go.
@@ -90,6 +101,10 @@ pub enum Act {
     Found(usize),
     /// 0 back, 1 forward, 2 again, 3 the address
     Web(u64, u8),
+    /// a tab, or something else in their bar, see `tabs.rs`
+    Leaf(u64, usize),
+    /// one that waits beside the stage
+    Wing(u64),
     /// 0 back, 1 forward, 2 icons, 3 list
     Folder(u64, u8),
     /// a place at the side of a folder
@@ -101,6 +116,15 @@ pub enum Act {
     App(u64, usize),
     /// what lies on the desktop
     Widget(usize),
+    /// one that could lie there
+    Kind(usize),
+    /// 0 back, 1 play or pause, 2 on, 3 its app, 4 how loud, 5 how far, 6 how loud the small sounds are
+    Media(u8),
+    /// the card of a reminder: 0 itself, 1 done, 2 later
+    Ring(u8),
+    /// a slider in the settings: where it lies, and how wide it is
+    Pull(u64, usize, i32, i32),
+    Speaker,
     Center,
     /// the dock beside its icons
     Tray,
@@ -127,12 +151,31 @@ pub enum Do {
     Off(String),
     /// with what is chosen in the folder in front
     File(&'static str),
+    /// an app leaves the desktop, until it is got again in the store
+    Away(String),
+    /// with the page in front
+    Web(&'static str),
+    /// with one of the widgets
+    Widget(usize, &'static str),
+    /// lays all of them in line again
+    Line,
+    /// with a field of the control center
+    Tile(usize, &'static str),
+    /// with what was clicked in a small program
+    Other(u64, usize),
 }
 pub struct Item {
     pub name: String,
     pub line: String,
     pub icon: String,
     pub what: Do,
+}
+
+/// A field of the control center: an icon, or wide and with words; its item's `icon` says "on".
+pub struct Control {
+    pub id: &'static str,
+    pub wide: bool,
+    pub it: Item,
 }
 
 pub enum Mode {
@@ -142,10 +185,18 @@ pub enum Mode {
     Dock { at: usize },
     Arrange,
     Control { at: usize },
+    /// what can be done with one of its fields, or beside them
+    Tile { n: Option<usize>, at: usize, place: (i32, i32) },
     /// what can be done with an icon of the dock
     Icon { n: usize, at: usize },
     /// what can be done in a folder: with what is chosen there, or with the folder; where it was clicked
     File { row: bool, at: usize, place: (i32, i32) },
+    /// the same for the desktop (none), or a widget
+    Desk { n: Option<usize>, at: usize, place: (i32, i32) },
+    /// the widgets there are
+    Gallery { at: usize },
+    /// words for a widget
+    Ask { n: usize, text: String },
 }
 impl Mode {
     /// what opens over everything else; 0: nothing
@@ -153,12 +204,28 @@ impl Mode {
         match self {
             Mode::Menu { .. } => 1,
             Mode::Search { .. } => 2,
-            Mode::Control { .. } => 3,
+            Mode::Control { .. } | Mode::Tile { .. } => 3,
             Mode::Icon { .. } => 4,
             Mode::File { .. } => 5,
+            Mode::Desk { .. } => 6,
+            Mode::Gallery { .. } => 7,
+            Mode::Ask { .. } => 8,
             _ => 0,
         }
     }
+}
+
+/// What plays at this moment, whoever plays it.
+pub struct Media {
+    pub title: String,
+    pub by: String,
+    pub plays: bool,
+    pub at: f64,
+    pub long: f64,
+    /// a file, or an address
+    pub cover: Option<String>,
+    /// the command of its app
+    pub app: &'static str,
 }
 
 enum Held {
@@ -176,11 +243,43 @@ enum Held {
         bottom: bool,
     },
     Shell(u64),
-    /// an icon of the dock: let go it opens, held longer it says what else it can do
-    Icon(usize, Instant),
+    /// one that waits beside the stage
+    Wing { group: u64, from: (i32, i32), on: bool },
+    /// a tab of a web window
+    Leaf { id: u64, n: usize, from: (i32, i32), on: bool },
+    /// an icon of the dock, or an app out of the search: let go it opens, carried it finds another place, or none
+    Icon {
+        app: String,
+        from: (i32, i32),
+        on: bool,
+        to: Option<usize>,
+        fresh: bool,
+    },
+    /// a widget, or one that is to become one: where the hand has it, in our pixels
+    Widget {
+        n: Option<usize>,
+        w: Widget,
+        grab: (i32, i32),
+        from: (i32, i32),
+        on: bool,
+    },
+    /// a field of the control center; by its right edge it becomes wide or small
+    Tile {
+        n: usize,
+        from: (i32, i32),
+        grab: (i32, i32),
+        at: (i32, i32),
+        on: bool,
+        edge: bool,
+    },
+    /// how loud, how far: as long as it is held
+    Pull(u64, usize, i32, i32),
+    Media(u8),
     /// things out of a folder: from which window, where they were taken, whether they are on their way
     File(u64, (i32, i32), bool),
     Other,
+    /// something in a small program
+    App(u64, usize),
 }
 
 const SHARP: u128 = 200;
@@ -207,6 +306,7 @@ pub struct Desk {
     pub hops: Vec<(String, Instant)>,
     pub sparks: Vec<((i32, i32), Instant)>,
     pub flips: Vec<(usize, Instant)>,
+    unheard: u8,
     pub press: Option<(Act, Instant)>,
     /// the space that goes, and since when
     pub slide: Option<(usize, Instant)>,
@@ -232,11 +332,33 @@ pub struct Desk {
     pub under: Option<(Canvas, Vec<(motion::R, Act)>)>,
     pub widgets_since: Instant,
     /// a reminder rings
-    pub ring: Option<Instant>,
+    pub ring_at: Option<(i32, i32, i32, i32)>,
+    pub ring: Option<(String, Instant)>,
+    rings: u8,
+    pub deck: Decks,
+    pub spot: crate::spotify::Spots,
+    /// pictures on the desktop itself
+    pub pics: Pics,
+    /// where the icons of the dock stand, beside its middle
+    pub spots: Vec<(String, f32)>,
+    spotted: Instant,
+    /// what was done on GitHub, day by day, and how much that is in a year
+    pub garden: Option<(Vec<u8>, i64)>,
+    /// where the slider for the sound lies
+    pub slider: std::cell::Cell<motion::R>,
+    pub cue_slider: std::cell::Cell<motion::R>,
+    pub clear_slider: std::cell::Cell<motion::R>,
+    pub seeker: std::cell::Cell<motion::R>,
     over_since: Instant,
     step: Every,
     looped: bool,
     browser: Option<Browser>,
+    sought: Instant,
+    /// the window in which one signs in
+    signing: Option<u64>,
+    /// when that was last done by itself
+    asked_who: Option<Instant>,
+    web_turn: Arc<std::sync::atomic::AtomicU64>,
     soft: Option<Instant>, // since when pages change so fast that half as fine will do
     painted: Instant,
     wheeled: Instant,
@@ -246,6 +368,20 @@ pub struct Desk {
     pub note: Option<(String, Instant)>,
     pub pal: Palette,
     pub colors: theme::Shell,
+    goal: (Palette, theme::Shell),
+    pub wings: crate::wings::Wings,
+    /// pages one was on, the newest last
+    pub visited: Vec<(String, String)>,
+    leaf_tap: ((u64, usize), Instant),
+    /// what glides to another place, or has become another thing: from, to, since when, and for how long
+    pub glides: RefCell<HashMap<u64, (f32, f32, Instant, f32)>>,
+    /// how the tiles of each space hang together
+    trees: [Option<Node>; 4],
+    /// where the next one goes, this time
+    once: Option<Side>,
+    /// the colours before, and since when they turn into the new ones
+    turning: Option<(Palette, theme::Shell, Instant)>,
+    turned: Instant,
     pub canvas: Canvas,
     pub paper: Option<Canvas>, // the wallpaper, drawn once
     pub dirty: bool,
@@ -267,8 +403,31 @@ impl Desk {
         let store = Store::open(dir);
         let geo = Geo::new(80, 24, (8, 16), false);
         let pal = theme::palette(false, theme::hue(""));
+        let t = tx.clone();
+        let wake: viewer::Wake = Arc::new(move || _ = t.send(Msg::Wake));
+        let t = tx.clone();
+        sound::obey(move |w| _ = t.send(Msg::Hand(w.into())));
         let mut d = Desk {
+            deck: std::rc::Rc::new(std::cell::RefCell::new(Deck::new(wake.clone()))),
+            spot: crate::spotify::Player::shared(wake.clone()),
+            pics: Pics::new(wake),
+            spots: vec![],
+            spotted: Instant::now(),
+            garden: crate::github::garden(),
+            slider: Default::default(),
+            cue_slider: Default::default(),
+            clear_slider: Default::default(),
+            seeker: Default::default(),
             colors: theme::shell("look", false, &pal),
+            goal: (pal, theme::shell("look", false, &pal)),
+            visited: std::fs::read(files::home_data().join("visited.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
+            leaf_tap: ((0, 0), Instant::now()),
+            wings: Default::default(),
+            glides: Default::default(),
+            trees: Default::default(),
+            once: None,
+            turning: None,
+            turned: Instant::now(),
             pal,
             store,
             geo,
@@ -286,6 +445,7 @@ impl Desk {
             hops: vec![],
             sparks: vec![],
             flips: vec![],
+            unheard: 0,
             press: None,
             slide: None,
             swell: 0.,
@@ -305,11 +465,17 @@ impl Desk {
             under: None,
             widgets_since: Instant::now(),
             ring: None,
+            ring_at: None,
+            rings: 0,
             over_since: Instant::now(),
             step: Every::new(STEP),
             looped: false,
             browser: None,
             soft: None,
+            signing: None,
+            asked_who: None,
+            sought: Instant::now(),
+            web_turn: Default::default(),
             painted: Instant::now(),
             wheeled: Instant::now(),
             focus: None,
@@ -373,12 +539,21 @@ impl Desk {
         self.held = None;
         self.mode = Mode::Plain;
         self.calm();
+        // nobody is here to see them
+        if let Some(b) = &mut self.browser {
+            for w in &mut self.wins {
+                if let Inside::Web(p) = &mut w.inside {
+                    b.doze(p);
+                }
+            }
+        }
     }
     /// Whatever moves is at its end.
     fn calm(&mut self) {
         self.comes.clear();
         self.ghosts.clear();
         self.hops.clear();
+        self.spots.clear();
         (self.panel, self.panel_at, self.note_at, self.slide, self.swell) = (0, None, None, None, 0.);
     }
     /// Nothing moves where there are only characters, or if one does not want it.
@@ -404,21 +579,77 @@ impl Desk {
     }
     /// Another space comes in from the side it lies at.
     fn to_space(&mut self, n: usize) {
+        if n != self.space {
+            cue(Cue::Slide);
+        }
         if n != self.space && self.lively() {
             self.slide = Some((self.space, Instant::now()));
         }
         self.space = n;
     }
 
+    /// From the old colours to the new ones, in a few steps.
+    fn turn_colors(&mut self) {
+        (self.pal, self.colors) = self.goal.clone();
+        let Some((p, s, since)) = &self.turning else { return };
+        let t = motion::out(motion::part(*since, 260.));
+        if t >= 1. {
+            self.turning = None;
+        } else {
+            let to = |a: theme::Rgb, b: theme::Rgb| theme::mix(a, b, t);
+            self.pal = std::array::from_fn(|i| to(p[i], self.goal.0[i]));
+            (self.colors.fg, self.colors.bg) = (to(s.fg, self.goal.1.fg), to(s.bg, self.goal.1.bg));
+            self.colors.ansi = std::array::from_fn(|i| to(s.ansi[i], self.goal.1.ansi[i]));
+        }
+        (self.under, self.dirty) = (None, true);
+    }
+    /// A colour or a whole theme: a light one belongs to the light look.
+    pub fn wear(&mut self, id: &str) {
+        if let Some(s) = self.store.config.scheme_of(id) {
+            let to = if s.paper() { "paper" } else { "night" };
+            if self.store.config.style != to {
+                self.store.set("style", to.into());
+            }
+        }
+        let l = if self.store.config.paper() { "paper" } else { "night" };
+        self.set(&format!("{l}.color"), id.into());
+    }
+    /// A theme of one's own is kept, and worn; without one it is taken away.
+    pub fn keep_theme(&mut self, id: &str, t: Option<crate::config::Theme>) {
+        let gone = t.is_none();
+        let v = t.and_then(|t| toml::Value::try_from(t).ok());
+        if gone {
+            for l in ["night", "paper"] {
+                if self.store.get(&format!("{l}.color")).and_then(|v| v.as_str()) == Some(id) {
+                    let c = crate::config::Config::default();
+                    self.store.set(&format!("{l}.color"), if l == "night" { c.night.color } else { c.paper.color }.into());
+                }
+            }
+        }
+        self.store.put("themes", id, v);
+        if gone {
+            self.configured();
+        } else {
+            self.wear(id);
+        }
+    }
     /// After a setting has changed.
     fn configured(&mut self) {
         let c = &self.store.config;
-        self.pal = theme::palette(c.paper(), c.pair());
-        self.colors = theme::shell(&c.shell.colors, c.paper(), &self.pal);
-        self.pal[theme::TERM as usize] = self.colors.bg;
+        let goal = c.palette();
+        if self.lively() && self.geo.pixels && goal.0 != self.goal.0 && self.turned.elapsed().as_millis() > 200 {
+            self.turning = Some((self.pal, self.colors.clone(), Instant::now()));
+        } else if goal.0 != self.goal.0 {
+            self.turning = None;
+        }
+        if goal.0 != self.goal.0 {
+            self.turned = Instant::now();
+        }
+        self.goal = goal;
+        self.turn_colors();
         (self.paper, self.under) = (None, None);
         self.dirty = true;
-        let s = c.shell.clone();
+        let s = self.store.config.shell.clone();
         for w in &mut self.wins {
             if let Inside::Shell(t) = &mut w.inside {
                 t.setup(&s);
@@ -427,13 +658,181 @@ impl Desk {
         if let Some(t) = self.store.trouble.clone() {
             self.tell(t);
         }
+        let s = &self.store.config.sound;
+        sound::volume(s.volume);
+        sound::cues(if s.cues { s.cue_volume.clamp(0, 100) as u32 } else { 0 });
+        let c = &self.store.config;
+        crate::shell::colors(&self.goal.1, &self.goal.0, c.paper(), c.scheme_of(&c.look().color));
         self.settle();
         self.look_up();
+    }
+    pub fn wake(&self) -> viewer::Wake {
+        let tx = self.tx.clone();
+        Arc::new(move || _ = tx.send(Msg::Wake))
+    }
+    /// Where the one sits who looks at this.
+    pub fn guest(&mut self, way: &str) {
+        sound::guest(way);
+        if self.store.config.sound.afar && sound::afar() {
+            std::thread::spawn(|| _ = sound::open());
+        }
+    }
+    /// The page with the sound: its address is copied, to be opened where one sits.
+    fn sound_afar(&mut self) {
+        match sound::open() {
+            Ok(at) => {
+                if !self.store.config.sound.afar {
+                    self.set("sound.afar", true.into());
+                }
+                self.copy(&at);
+                self.tell(if sound::afar() { "Link copied: open Safari where you sit, paste it there" } else { "Link copied: for a browser on this machine" });
+            }
+            Err(e) => self.tell(e),
+        }
+    }
+    // music ---------------------------------------------------------------------------------------------------------
+    pub fn media(&self) -> Option<Media> {
+        let d = self.deck.borrow();
+        let of_deck = d.song().map(|s| Media {
+            title: s.title.clone(), by: if s.by.is_empty() { s.album.clone() } else { s.by.clone() }, plays: d.plays, at: d.place(), long: s.long, cover: d.cover.as_ref().map(|c| c.to_string_lossy().to_string()), app: "@music",
+        });
+        let other = self.spot.borrow().media();
+        // what plays goes before what stands still, a film before a song
+        let films = self.wins.iter().rev().filter_map(|w| if let Inside::App(a) = &w.inside { a.media() } else { None });
+        let mut all: Vec<Media> = films.chain(of_deck).chain(other).collect();
+        let n = all.iter().position(|m| m.plays).unwrap_or(0);
+        (n < all.len()).then(|| all.swap_remove(n))
+    }
+    /// The film that `media` speaks of.
+    fn screening(&mut self, plays: bool) -> Option<&mut Box<dyn crate::apps::App>> {
+        self.wins.iter_mut().rev().find_map(|w| match &mut w.inside {
+            Inside::App(a) if a.media().is_some_and(|m| m.plays == plays) => Some(a),
+            _ => None,
+        })
+    }
+    pub fn media_do(&mut self, what: &str) {
+        (self.under, self.dirty) = (None, true);
+        match self.media() {
+            Some(m) if m.app == "film" => {
+                if let Some(f) = self.screening(m.plays) {
+                    f.steer(what, 0.);
+                }
+            }
+            Some(m) if m.app == "@spotify" => self.spot.borrow_mut().order(what),
+            Some(m) => {
+                let mut d = self.deck.borrow_mut();
+                match what {
+                    "next" => d.go(1),
+                    "previous" => d.go(-1),
+                    "play" if !m.plays => d.toggle(),
+                    "pause" if m.plays => d.toggle(),
+                    "toggle" => d.toggle(),
+                    _ => {}
+                }
+            }
+            None if what != "pause" => self.run_command("@music"),
+            _ => {}
+        }
+    }
+    pub fn drags(&self, id: u64, n: usize) -> bool {
+        matches!(self.held, Some(Held::App(i, m)) if i == id && m == n)
+    }
+    fn app_drag(&mut self, id: u64, n: usize, p: (i32, i32), done: bool) {
+        let at = (p.0 / self.geo.p, p.1 / self.geo.p);
+        let Some(i) = self.index(id) else { return };
+        if let Inside::App(a) = &mut self.wins[i].inside {
+            let r = a.drag(n, at, done);
+            self.said(i, r);
+        }
+    }
+    /// Whether this slider is in the hand.
+    pub fn holds(&self, a: &Act) -> bool {
+        matches!((&self.held, a), (Some(Held::Media(h)), Act::Media(w)) if h == w)
+    }
+    /// A slider in the settings goes to where the hand is.
+    fn slide_to(&mut self, id: u64, r: usize, x: i32, w: i32, p: (i32, i32)) {
+        let Some(Inside::Settings { tab, .. }) = self.index(id).map(|i| &self.wins[i].inside) else { return };
+        let rows = settings::rows(*tab, &self.store);
+        let Some(row) = rows.get(r) else { return };
+        let settings::Kind::Choice(c) = &row.kind else { return };
+        let t = ((p.0 as f32 / self.geo.p as f32 - x as f32) / w.max(1) as f32).clamp(0., 1.);
+        let v = c[(t * (c.len() - 1) as f32).round() as usize].0.clone();
+        if self.store.get(&row.path) != Some(&v) {
+            self.store.set(&row.path, v);
+            self.configured();
+            cue(Cue::Tick);
+            self.dirty = true;
+        }
+    }
+    fn media_to(&mut self, what: u8, p: (i32, i32)) {
+        let r = match what { 4 => self.slider.get(), 6 => self.cue_slider.get(), 7 => self.clear_slider.get(), _ => self.seeker.get() };
+        let v = ((p.0 / self.geo.p - r.0) as f64 / r.2.max(1) as f64).clamp(0., 1.);
+        (self.under, self.dirty) = (None, true);
+        if what == 7 {
+            let v = (v * 20.).round() as i64 * 5;
+            if v != self.store.config.look().clear {
+                let l = if self.store.config.paper() { "paper" } else { "night" };
+                self.store.set(&format!("{l}.clear"), v.into());
+                cue(Cue::Tick);
+            }
+        } else if what == 6 {
+            // all the way down is off
+            let v = (v * 20.).round() as i64 * 5;
+            let was = if self.store.config.sound.cues { self.store.config.sound.cue_volume } else { 0 };
+            if v != was {
+                self.store.set("sound.cues", (v > 0).into());
+                if v > 0 {
+                    self.store.set("sound.cue_volume", v.into());
+                }
+                sound::cues(v as u32);
+                cue(Cue::On);
+            }
+        } else if what == 4 {
+            let v = (v * 20.).round() as i64 * 5;
+            if v != self.store.config.sound.volume {
+                self.store.set("sound.volume", v.into());
+                sound::volume(v);
+                cue(Cue::Tick);
+            }
+        } else if let Some(m) = self.media() {
+            if m.app == "film" {
+                // not at every step of the hand: each one starts the film anew
+                if self.sought.elapsed().as_millis() > 180 {
+                    self.sought = Instant::now();
+                    if let Some(f) = self.screening(m.plays) {
+                        f.steer("seek", (v * m.long).min(m.long - 1.).max(0.));
+                    }
+                }
+            } else if m.app == "@spotify" {
+                self.spot.borrow_mut().seek(v * m.long);
+            } else {
+                self.deck.borrow_mut().seek(v * m.long);
+            }
+        }
+    }
+    /// What the page on the other side shows.
+    fn show_sound(&self) {
+        if !self.store.config.sound.afar && sound::ears().0 == 0 {
+            return;
+        }
+        let m = self.media();
+        let colors = [GROUND, TEXT, TOP].map(|l| self.pal[l as usize]);
+        sound::show(m.map_or(sound::Shown { colors, ..Default::default() }, |m| sound::Shown {
+            title: m.title, by: m.by, plays: m.plays, cover: m.cover.and_then(|c| if c.starts_with("http") { crate::kit::fetched(&c) } else { Some(c.into()) }), colors,
+        }));
+    }
+    /// The app with this command, as if one had clicked on it.
+    fn run_command(&mut self, command: &str) {
+        let id = self.store.config.apps.iter().find(|a| a.1.command == command && a.1.on).map(|a| a.0.clone());
+        match id {
+            Some(id) => self.run_app(&id),
+            None => self.tell("Its app is not in the settings any more"),
+        }
     }
     /// The weather, if somebody wants to see it.
     fn look_up(&mut self) {
         let c = &self.store.config.widgets;
-        let seen = c.show && c.weather || self.wins.iter().any(|w| w.icon == "partly");
+        let seen = c.show && c.all().iter().any(|w| w.kind == "weather") || self.wins.iter().any(|w| w.icon == "partly");
         if seen || c.place.is_empty() {
             let tx = self.tx.clone();
             if self.sky.borrow_mut().look(&c.place, &c.unit, move |r| _ = tx.send(Msg::Sky(r))) {
@@ -447,11 +846,10 @@ impl Desk {
     }
     /// With tiles, every window finds its place again.
     fn settle(&mut self) {
-        if self.store.config.windows.layout == "tiles"
-            && !matches!(self.held, Some(Held::Move { .. }))
-        {
-            self.side_by_side();
+        if self.tiled() && !matches!(self.held, Some(Held::Move { .. })) {
+            self.tile();
         }
+        self.wings_settle();
         self.fit_focus();
     }
     fn fit_focus(&mut self) {
@@ -477,19 +875,27 @@ impl Desk {
     pub fn dock_seen(&self) -> bool {
         match self.store.config.dock.show.as_str() {
             "always" => true,
-            "edge" => self.near || matches!(self.mode, Mode::Dock { .. } | Mode::Icon { .. }),
-            _ => matches!(self.mode, Mode::Dock { .. } | Mode::Icon { .. }),
+            "edge" => self.near || self.aside(),
+            _ => self.aside(),
         }
+    }
+    fn aside(&self) -> bool {
+        matches!(self.mode, Mode::Dock { .. } | Mode::Icon { .. }) || matches!(self.held, Some(Held::Icon { on: true, .. }))
     }
     pub fn tell(&mut self, t: impl Into<String>) {
         self.note = Some((t.into(), Instant::now()));
-        self.ring = None;
+        cue(Cue::Note);
         self.dirty = true;
+    }
+    fn quiet(&mut self) {
+        let at = self.ring_at.take();
+        self.fade(at, 0, -14);
+        (self.ring, self.dirty) = (None, true);
     }
     /// A reminder: it rings, shakes, and its icon hops.
     fn alarm(&mut self, t: String) {
-        self.tell(t);
-        self.ring = Some(Instant::now());
+        (self.ring, self.rings, self.dirty) = (Some((t, Instant::now())), 1, true);
+        cue(Cue::Bell);
         self.say.push(7);
         if self.lively() {
             self.hops.push(("reminders".into(), Instant::now()));
@@ -497,14 +903,15 @@ impl Desk {
     }
     /// Which step of a film it is, for what the pointer is on, as long as somebody is there.
     pub fn film(&self, a: &Act) -> Option<i32> {
-        let free = matches!(self.held, None | Some(Held::File(..))) && matches!(self.mode, Mode::Plain | Mode::Search { .. });
-        let on = self.over.as_ref() == Some(a) && self.lively() && free && self.hand.elapsed().as_secs() < 4;
+        let free = matches!(self.held, None | Some(Held::File(..))) && matches!(self.mode, Mode::Plain | Mode::Search { .. } | Mode::Gallery { .. });
+        let on = self.over.as_ref() == Some(a) && self.store.config.windows.icons && self.lively() && free && self.hand.elapsed().as_secs() < 4;
         on.then(|| (self.over_since.elapsed().as_millis() / STEP) as i32)
     }
     /// The same for a window that moves by itself: only the one in front, and not for ever.
     pub fn plays(&self, id: u64) -> Option<i32> {
         let w = self.front().map(|i| &self.wins[i]).filter(|w| w.id == id)?;
         let on = match &w.inside {
+            Inside::App(a) if a.dances() => return (self.lively() && matches!(self.mode, Mode::Plain)).then(|| (self.begun.elapsed().as_millis() / STEP) as i32),
             Inside::App(a) => a.loops(),
             Inside::Machine => true,
             Inside::Files(f) => f.all.is_empty() && !f.busy && f.trouble.is_none(),
@@ -516,10 +923,11 @@ impl Desk {
     fn looping(&self) -> bool {
         let over = self.over.as_ref().is_some_and(|a| match a {
             Act::Row(id, _) => self.index(*id).is_some_and(|i| matches!(self.wins[i].inside, Inside::Files(_))),
-            Act::Dock(_) | Act::Widget(_) | Act::Found(_) | Act::Bar(0) => true,
+            Act::Dock(_) | Act::Widget(_) | Act::Kind(_) | Act::Found(_) | Act::Bar(0) => true,
             _ => false,
         } && self.film(a).is_some());
-        over || self.ring.is_some() && self.note.is_some() && self.lively() || self.front().is_some_and(|i| self.plays(self.wins[i].id).is_some())
+        let turns = matches!(self.mode, Mode::Control { .. }) && self.lively() && self.media().is_some_and(|m| m.plays);
+        over || turns || matches!(self.mode, Mode::Gallery { .. }) || self.ring.is_some() && self.lively() || self.front().is_some_and(|i| self.plays(self.wins[i].id).is_some())
     }
     /// Something in a window, or on the desktop, is still on its way to its place.
     fn scenes(&self) -> bool {
@@ -535,28 +943,68 @@ impl Desk {
     }
     /// Pictures that were being read, and films.
     pub fn woken(&mut self) {
-        for w in &mut self.wins {
+        self.beat();
+        self.tick_apps();
+    }
+    fn tick_apps(&mut self) {
+        let mut said = vec![];
+        for (i, w) in self.wins.iter_mut().enumerate() {
             if let Inside::App(a) = &mut w.inside {
                 if a.tick() {
                     self.dirty |= !w.hidden && w.space == self.space;
                     if a.plays() {
                         self.soft = Some(Instant::now());
                     }
+                    if let Some(n) = a.name() {
+                        w.name = n;
+                    }
+                }
+                if let Some(r) = a.news() {
+                    said.push((i, r));
                 }
             }
+        }
+        for (i, r) in said {
+            self.said(i, Some(r));
+        }
+    }
+    /// What plays on without a window, and what else came from beside.
+    fn beat(&mut self) {
+        let mut new = self.pics.news();
+        new |= self.deck.borrow_mut().tick();
+        new |= self.spot.borrow_mut().tick();
+        if let Some(g) = crate::github::grown() {
+            self.garden = Some(g);
+            new = true;
+        }
+        let t = self.spot.borrow_mut().trouble.take();
+        if let Some(t) = t {
+            self.tell(t);
+        }
+        if new {
+            (self.under, self.dirty) = (None, true);
+            self.show_sound();
         }
     }
     fn said(&mut self, i: usize, r: apps::Reply) {
         (self.under, self.dirty) = (None, true);
         if let Inside::App(a) = &self.wins[i].inside {
             // pictures are called what they are
-            if let Some(n) = a.name().filter(|_| self.wins[i].icon == "picture") {
+            if let Some(n) = a.name().filter(|_| self.wins[i].icon == "picture" || self.wins[i].icon == "books") {
                 self.wins[i].name = n;
             }
         }
         match r {
             Some(Say::Tell(t)) if !t.is_empty() => self.tell(t),
+            Some(Say::Set("sound.afar", _)) => self.sound_afar(),
             Some(Say::Set(k, v)) => self.set(k, v.into()),
+            Some(Say::Web(to)) => self.visit(&to),
+            Some(Say::Shell(name, c)) => self.open_shell(&name, "shell", &c),
+            Some(Say::Do(f)) => f(self),
+            Some(Say::Copy(t)) => {
+                self.copy(&t);
+                self.tell("Copied");
+            }
             _ => {}
         }
     }
@@ -574,7 +1022,7 @@ impl Desk {
                 self.machine.ask();
             }
             self.dirty |= seen
-                || self.store.config.widgets.show && self.store.config.widgets.machine
+                || self.store.config.widgets.show && self.store.config.widgets.all().iter().any(|w| w.kind == "machine")
                 || c.temperature && old.heat != self.machine.heat
                 || c.load
                     && old.load.map(|v| (v * 100.) as i32)
@@ -588,15 +1036,20 @@ impl Desk {
                 self.configured();
             }
             self.under = None;
+            self.show_sound();
+            // something sounds, and there is nobody to hear it: say once how one would
+            self.unheard = if sound::afar() && sound::loud() && sound::ears() == (0, false) { self.unheard.saturating_add(1) } else if self.unheard < 3 { 0 } else { self.unheard };
+            if self.unheard == 3 {
+                let k = self.combo("control");
+                self.tell(format!("To hear this where you sit: {k}, Hear it here"));
+            }
             let due = self.book.borrow_mut().due();
             due.into_iter().for_each(|t| self.alarm(t));
             self.look_up();
         }
-        for w in &mut self.wins {
-            if let Inside::App(a) = &mut w.inside {
-                self.dirty |= a.tick();
-            }
-        }
+        self.tick_apps();
+        self.beat();
+        self.dirty |= matches!(self.mode, Mode::Control { .. }) && self.media().is_some_and(|m| m.plays);
         let now = crate::machine::clock(&self.store.config.bar.clock);
         if now != self.clock {
             self.clock = now;
@@ -605,12 +1058,22 @@ impl Desk {
         if self
             .note
             .as_ref()
-            .is_some_and(|n| n.1.elapsed().as_secs() >= if self.ring.is_some() { 9 } else { 4 })
+            .is_some_and(|n| n.1.elapsed().as_secs() >= 4)
         {
             let at = self.note_at.take();
             self.fade(at, 14, 0);
-            (self.note, self.ring) = (None, None);
+            self.note = None;
             self.dirty = true;
+        }
+        // it rings four times, and lets itself be seen for two minutes
+        if let Some(s) = self.ring.as_ref().map(|r| r.1.elapsed().as_secs()) {
+            if self.rings < 4 && s >= self.rings as u64 * 6 {
+                self.rings += 1;
+                cue(Cue::Bell);
+            }
+            if s >= 120 {
+                self.quiet();
+            }
         }
     }
     pub fn clock(&self) -> &(String, String) {
@@ -621,7 +1084,15 @@ impl Desk {
         let Some(i) = self.wins.iter().position(|w| w.id == id) else {
             return;
         };
-        let Some(b) = b else { return self.close(id) };
+        let Some(b) = b else {
+            if let Inside::Shell(t) = &mut self.wins[i].inside {
+                if t.failed(&self.colors) {
+                    self.dirty = true;
+                    return cue(Cue::Wrong);
+                }
+            }
+            return self.close(id);
+        };
         let seen = !self.wins[i].hidden && self.wins[i].space == self.space;
         let Inside::Shell(t) = &mut self.wins[i].inside else {
             return;
@@ -650,17 +1121,32 @@ impl Desk {
             .extend(format!("\x1b]52;c;{}\x1b\\", keys::base64(t.as_bytes())).bytes());
     }
     fn pages(wins: &mut [Win]) -> Vec<(u64, &mut Page)> {
-        wins.iter_mut()
-            .filter_map(|w| match &mut w.inside {
-                Inside::Web(p) => Some((w.id, &mut **p)),
-                _ => None,
-            })
-            .collect()
+        let mut v = vec![];
+        for w in wins {
+            if let Inside::Web(p) = &mut w.inside {
+                v.push((w.id, &mut **p));
+                v.extend(w.rack.iter_mut().flat_map(|k| k.awake()).map(|p| (w.id, p)));
+            }
+        }
+        v
     }
     pub fn heard_web(&mut self, e: Ev) {
+        if let Ev::Json(v) = &e {
+            match v["method"].as_str() {
+                Some("Desk.again") => return self.web_again(),
+                Some("Desk.done") => {
+                    if let Some(id) = self.signing {
+                        self.close(id);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         if matches!(e, Ev::Gone) {
             if self.browser.take().is_some() {
-                let all: Vec<u64> = Self::pages(&mut self.wins).iter().map(|p| p.0).collect();
+                self.listen(false);
+                let all: Vec<u64> = Self::pages(&mut self.wins).iter().map(|p| p.1.key).collect();
                 if !all.is_empty() {
                     self.tell("The browser has ended");
                 }
@@ -680,7 +1166,16 @@ impl Desk {
                 web::Wish::Draw => self.dirty = true,
                 web::Wish::Name(id, t) => {
                     if let Some(i) = self.index(id) {
-                        self.wins[i].name = if t.is_empty() { "Web".into() } else { t };
+                        let (chat, was) = (self.wins[i].icon == "chat", self.badge("chat").unwrap_or(0));
+                        self.wins[i].name = if t.is_empty() { if chat { "WhatsApp" } else if matches!(&self.wins[i].inside, Inside::Web(p) if p.app) { "Program" } else { "Web" }.into() } else { t };
+                        if chat && self.badge("chat").unwrap_or(0) > was {
+                            self.tell("A new message on WhatsApp");
+                            cue(Cue::Bell);
+                            if self.lively() {
+                                self.hops.push(("chat".into(), Instant::now()));
+                            }
+                        }
+                        self.learn(i);
                     }
                 }
                 web::Wish::Copy(t) => {
@@ -690,6 +1185,74 @@ impl Desk {
                     }
                 }
                 web::Wish::Tell(t) => self.tell(t),
+                web::Wish::Open(w, url) => match self.index(w) {
+                    Some(i) if self.wins[i].rack.is_some() && self.store.config.web.popups == "tab" => self.tab_new(i, &url, true),
+                    Some(i) if !matches!(&self.wins[i].inside, Inside::Web(p) if p.app) => {
+                        if let (Inside::Web(p), Some(b)) = (&mut self.wins[i].inside, &mut self.browser) {
+                            b.go(p, &url);
+                        }
+                    }
+                    _ => self.visit(&url),
+                },
+                web::Wish::Did(_, t) => match t.as_str() {
+                    "press" => cue(Cue::Press),
+                    "on" => cue(Cue::On),
+                    "off" => cue(Cue::Off),
+                    "show" => cue(Cue::Pop),
+                    "key" => cue(Cue::Tick),
+                    "send" | "sent" => cue(Cue::Sent),
+                    "came" => cue(Cue::Came),
+                    "copy" => cue(Cue::Copy),
+                    _ => {}
+                },
+            }
+        }
+        self.who_asks();
+    }
+    /// Google asks who one is, and would refuse the answer here: the window for that opens by itself. Not again for a
+    /// while, so that whoever closes it without an answer is left alone.
+    fn who_asks(&mut self) {
+        if self.signing.is_some() || self.asked_who.is_some_and(|t| t.elapsed().as_secs() < 90) || !self.geo.pixels {
+            return;
+        }
+        let mut to = None;
+        for (_, p) in Self::pages(&mut self.wins) {
+            if let Some((ask, back)) = (!p.plain && !p.back).then(|| web::asks_who(&p.url)).flatten() {
+                p.url = back;
+                to = Some(ask);
+            }
+        }
+        if let Some(u) = to {
+            self.asked_who = Some(Instant::now());
+            self.sign_in(&u);
+        }
+    }
+    /// What the browser plays is fetched from where it plays to.
+    fn listen(&self, on: bool) {
+        std::thread::spawn(move || sound::hear(on));
+    }
+    /// What a browser says is heard only as long as it is the one in use: the last words of an old one close nothing.
+    fn web_ear(&mut self) -> impl Fn(Ev) -> bool + Send + Sync + 'static {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (tx, turn) = (self.tx.clone(), self.web_turn.clone());
+        let mine = turn.fetch_add(1, SeqCst) + 1;
+        move |e| turn.load(SeqCst) == mine && tx.send(Msg::Web(e)).is_ok()
+    }
+    fn start_web(&mut self) -> bool {
+        let c = self.store.config.web.clone();
+        let Some(program) = web::program(&c) else { return false };
+        let ear = self.web_ear();
+        let dark = (c.look != "own").then(|| !self.store.config.paper());
+        let (g, zoom) = (self.geo, c.zoom.clamp(25, 400) as f32 / 100.);
+        match Browser::start(&program, &c, dark, (g.cols * g.cw, g.rows * g.ch), g.ch as f32 / 16. * zoom, ear) {
+            Ok(b) => {
+                self.browser = Some(b);
+                self.listen(c.sound);
+                true
+            }
+            Err(e) => {
+                self.tell(e);
+                false
             }
         }
     }
@@ -702,22 +1265,510 @@ impl Desk {
             }
             return self.open_shell(a, icon, &format!("w3m '{}'", to.replace('\'', "%27")));
         };
-        if self.browser.is_none() {
-            let tx = self.tx.clone();
-            let dark = (c.look != "own").then(|| !self.store.config.paper());
-            match Browser::start(&program, &c, dark, move |e| tx.send(Msg::Web(e)).is_ok()) {
-                Ok(b) => self.browser = Some(b),
-                Err(e) => return self.tell(e),
-            }
+        let _ = program;
+        if let Some(id) = self.signing {
+            self.raise(id);
+            return self.tell("Close the sign-in window first");
+        }
+        if self.browser.is_none() && !self.start_web() {
+            return;
         }
         let (_, _, w, h) = self.area();
-        let (to, size) = (to.to_string(), (w * 3 / 4, h * 9 / 10));
-        self.add(a, icon, size, |d, id, _| {
+        let (to, size, app) = (to.to_string(), (w * 3 / 4, h * 9 / 10), icon != "web");
+        let (n, first) = (self.wins.len(), to.clone());
+        self.add(a, icon, size, |d, _, _| {
+            let mut p = Page::new(to);
+            p.app = app;
             if let Some(b) = &mut d.browser {
-                b.open(id);
+                b.open(p.key);
             }
-            Ok(Inside::Web(Box::new(Page::new(to))))
+            Ok(Inside::Web(Box::new(p)))
         });
+        if self.wins.len() > n && !app {
+            let mut k = Rack::new(&first);
+            k.fit(&self.store.config.web);
+            if let Some(w) = self.wins.last_mut() {
+                w.rack = Some(Box::new(k));
+            }
+        }
+    }
+    /// A page from somewhere else: in a tab where there is a web window, else in a new one.
+    fn visit(&mut self, url: &str) {
+        match self.wins.iter().position(|w| w.rack.is_some() && w.space == self.space) {
+            Some(i) => {
+                let id = self.wins[i].id;
+                self.tab_new(i, url, true);
+                self.raise(id);
+            }
+            None => self.open_web("Web", "web", url),
+        }
+    }
+    /// The browser, with the tabs of last time.
+    fn open_browser(&mut self, a: &str, icon: &str) {
+        let c = self.store.config.web.clone();
+        if !self.geo.pixels || self.wins.iter().any(|w| w.rack.as_ref().is_some_and(|k| k.keeps)) {
+            return self.open_web(a, icon, &c.start);
+        }
+        let mut k = Rack::kept(&c.start, c.restore);
+        let (n, to) = (self.wins.len(), k.all[k.at].url.clone());
+        self.open_web(a, icon, &to);
+        if self.wins.len() > n {
+            k.fit(&c);
+            if let Some(w) = self.wins.last_mut().filter(|w| w.rack.is_some()) {
+                w.rack = Some(Box::new(k));
+            }
+        }
+    }
+    /// What its page is called and where it is goes to its tab, and to those one was on.
+    fn learn(&mut self, i: usize) {
+        let w = &mut self.wins[i];
+        let (Inside::Web(p), Some(k)) = (&w.inside, &mut w.rack) else { return };
+        if !k.learn(p) {
+            return;
+        }
+        k.save();
+        if self.store.config.web.remember && p.url.starts_with("http") && !p.title.is_empty() && p.title != "Web" {
+            let (url, title) = (p.url.clone(), p.title.clone());
+            self.visited.retain(|v| v.0 != url);
+            self.visited.push((url, title));
+            let over = self.visited.len().saturating_sub(400);
+            self.visited.drain(..over);
+            crate::kit::keep(&files::home_data().join("visited.json"), serde_json::json!(self.visited).to_string().as_bytes());
+        }
+    }
+    /// Another tab comes to the front, and wakes up if it slept.
+    fn tab_to(&mut self, i: usize, n: usize) {
+        self.learn(i);
+        let w = &mut self.wins[i];
+        let (Inside::Web(p), Some(k), Some(b)) = (&mut w.inside, &mut w.rack, &mut self.browser) else { return };
+        k.peek &= self.store.config.web.tabs == "hover";
+        if n >= k.all.len() || n == k.at {
+            return;
+        }
+        cue(Cue::Slide);
+        let t = &mut k.all[n];
+        let mut new = t.page.take().unwrap_or_else(|| {
+            let mut p = Page::new(t.url.clone());
+            if !t.title.is_empty() {
+                p.title = t.title.clone();
+            }
+            b.open(p.key);
+            Box::new(p)
+        });
+        new.back = false;
+        if t.kind < 2 {
+            k.space = t.space;
+        }
+        let mut old = std::mem::replace(p, new);
+        old.typing = None;
+        b.rest(&mut old);
+        let was = &mut k.all[k.at];
+        (was.page, was.used) = (Some(old), Instant::now());
+        (k.at, k.pick) = (n, None);
+        let name = k.all[n].called();
+        k.save();
+        self.wins[i].name = name;
+        self.dirty = true;
+    }
+    fn tab_new(&mut self, i: usize, url: &str, front: bool) {
+        let beside = self.store.config.web.beside;
+        let Some(k) = &mut self.wins[i].rack else { return };
+        let n = k.insert(crate::tabs::Tab::new(url, "", 0, k.space), beside);
+        if front {
+            self.tab_to(i, n);
+        } else {
+            cue(Cue::Pop);
+            self.dirty = true;
+        }
+    }
+    fn tab_close(&mut self, i: usize, n: usize) {
+        let sleeps = self.store.config.web.pinned == "sleep";
+        let Some(k) = &mut self.wins[i].rack else { return };
+        if n >= k.all.len() {
+            return;
+        }
+        let only = k.all[n].kind > 0 && sleeps;
+        // the next to come: the neighbour, if it may be seen here
+        let next = Some(k.beside(1)).filter(|m| *m != n && *m > n).or(Some(k.beside(-1)).filter(|m| *m != n)).or((0..k.all.len()).find(|m| *m != n));
+        if n == k.at {
+            let id = self.wins[i].id;
+            let Some(next) = next else { return self.close(id) };
+            self.tab_to(i, next);
+        }
+        cue(Cue::Paper);
+        let Some(k) = &mut self.wins[i].rack else { return };
+        if let (Some(p), Some(b)) = (k.all[n].page.take(), &mut self.browser) {
+            b.close(&p);
+        }
+        if !only {
+            let t = k.remove(n);
+            if !t.url.is_empty() {
+                k.gone.push((t.url, t.title));
+            }
+        }
+        k.save();
+        self.dirty = true;
+    }
+    /// Another space: its last tab, or a new one in it.
+    fn tab_space(&mut self, i: usize, n: usize) {
+        let start = self.store.config.web.start.clone();
+        let Some(k) = &mut self.wins[i].rack else { return };
+        if n >= k.spaces.len() {
+            return;
+        }
+        k.space = n;
+        cue(Cue::Slide);
+        self.dirty = true;
+        if k.all[k.at].kind == 2 || k.all[k.at].space == n {
+            return;
+        }
+        let to = (0..k.all.len()).filter(|t| k.all[*t].space == n && k.all[*t].kind < 2).max_by_key(|t| k.all[*t].used);
+        match to {
+            Some(t) => self.tab_to(i, t),
+            None => self.tab_new(i, &start, true),
+        }
+    }
+    pub fn leafs(&self, id: u64, n: usize) -> bool {
+        matches!(self.held, Some(Held::Leaf { id: i, n: m, on: true, .. }) if i == id && m == n)
+    }
+    /// A press on something in the bar with the tabs.
+    fn leaf(&mut self, i: usize, n: usize, b: u32, p: (i32, i32)) {
+        use crate::tabs::*;
+        let g = self.geo;
+        let id = self.wins[i].id;
+        let twice = self.leaf_tap.0 == (id, n) && self.leaf_tap.1.elapsed().as_millis() < 400;
+        self.leaf_tap = ((id, n), Instant::now());
+        let Some(k) = &mut self.wins[i].rack else { return };
+        k.naming = None;
+        if b & 3 == 2 && (n < NEW || (SPACE..MORE - 1).contains(&n)) {
+            k.aim = Some(n);
+            self.mode = Mode::File { row: true, at: 0, place: (p.0 / g.p, p.1 / g.p) };
+            return;
+        }
+        match n {
+            _ if n < NEW && b & 3 == 1 => self.tab_close(i, n),
+            _ if n < NEW && twice => k.naming = Some((n, k.all.get(n).map(|t| t.called()).unwrap_or_default())),
+            _ if n < NEW => {
+                self.held = Some(Held::Leaf { id, n, from: p, on: false });
+                self.tab_to(i, n);
+            }
+            NEW => self.tab_new(i, "", true),
+            MORE => {
+                let name = ["Work", "Learn", "Play", "Read", "Shop", "Music", "Travel", "Other"].iter().find(|n| !k.spaces.iter().any(|s| s == *n)).unwrap_or(&"More");
+                k.spaces.push(name.to_string());
+                let n = k.spaces.len() - 1;
+                self.tab_space(i, n);
+                if let Some(k) = &mut self.wins[i].rack {
+                    k.naming = Some((SPACE + n, String::new()));
+                }
+            }
+            SIDE => self.tab_bar(),
+            _ if n >= HIT => self.tab_hit(i, n - HIT),
+            _ if (SPACE..MORE - 1).contains(&n) => self.tab_space(i, n - SPACE),
+            _ if (CLOSE..SPACE).contains(&n) => self.tab_close(i, n - CLOSE),
+            _ => {}
+        }
+        self.dirty = true;
+    }
+    /// The bar: beside the page, or only when the hand comes.
+    fn tab_bar(&mut self) {
+        let to = if self.store.config.web.tabs == "side" { "hover" } else { "side" };
+        cue(if to == "side" { Cue::On } else { Cue::Off });
+        self.set("web.tabs", to.into());
+        self.tell(if to == "side" { "Tabs stand beside the page" } else { "Tabs come when the hand is at the edge" });
+    }
+    /// What was offered under the address is taken.
+    fn tab_hit(&mut self, i: usize, n: usize) {
+        let w = &mut self.wins[i];
+        let (Inside::Web(p), Some(k), Some(b)) = (&mut w.inside, &mut w.rack, &mut self.browser) else { return };
+        let Some(h) = k.hits(p.typing.as_deref().unwrap_or(""), &self.visited).into_iter().nth(n) else { return };
+        k.pick = None;
+        p.typing = None;
+        match h.tab {
+            Some(t) => {
+                let (from, empty) = (k.at, p.url.is_empty());
+                self.tab_to(i, t);
+                if empty {
+                    self.tab_close(i, from);
+                }
+            }
+            None => b.go(p, &h.url),
+        }
+        self.dirty = true;
+    }
+    /// Carried over another one, a tab takes its place.
+    fn leaf_drag(&mut self, p: (i32, i32)) {
+        let g = self.geo;
+        let Some(Held::Leaf { id, n, from, on }) = &mut self.held else { return };
+        *on |= (p.0 - from.0).abs() + (p.1 - from.1).abs() > g.ch / 2;
+        if !*on {
+            return;
+        }
+        let (id, n) = (*id, *n);
+        let at = (p.0 / g.p, p.1 / g.p);
+        let to = self.hits.iter().rev().find_map(|h| match h.act {
+            Act::Leaf(i, m) if i == id && m < crate::tabs::NEW && at.0 >= h.r.0 && at.0 < h.r.0 + h.r.2 && at.1 >= h.r.1 && at.1 < h.r.1 + h.r.3 => Some(m),
+            _ => None,
+        });
+        self.dirty = true;
+        let (Some(to), Some(i)) = (to.filter(|t| *t != n), self.index(id)) else { return };
+        // not again until what moved there is there
+        if self.leaf_tap.1.elapsed().as_millis() < 170 {
+            return;
+        }
+        self.leaf_tap.1 = Instant::now();
+        if let Some(k) = &mut self.wins[i].rack {
+            k.carry(n, to);
+            cue(Cue::Tick);
+        }
+        if let Some(Held::Leaf { n, .. }) = &mut self.held {
+            *n = to;
+        }
+    }
+    fn tab_menu(k: &Rack, n: usize) -> Vec<Item> {
+        let mut v = vec![];
+        let mut add = |name: &str, line: &str, what: &'static str| v.push(Item { name: name.into(), line: line.into(), icon: String::new(), what: Do::Web(what) });
+        if n >= crate::tabs::SPACE {
+            add("Rename", "", "tab-name");
+            if k.spaces.len() > 1 {
+                add("Remove this space", "its tabs go to the first", "tab-space-away");
+            }
+            return v;
+        }
+        let Some(t) = k.all.get(n) else { return v };
+        add("Close", "Ctrl+W", "tab-close");
+        add(if t.kind == 1 { "No longer pinned" } else { "Pin" }, "Ctrl+D", "tab-pin");
+        add(if t.kind == 2 { "No longer on top" } else { "Always there, on top" }, "", "tab-top");
+        add("Rename", "click twice", "tab-name");
+        add("Beside this, in a window", "", "tab-split");
+        add("One more of it", "", "tab-twice");
+        if t.page.is_some() {
+            add("Let it sleep", "", "tab-sleep");
+        }
+        if k.spaces.len() > 1 && t.kind < 2 {
+            add("To the next space", "", "tab-space");
+        }
+        add("Copy its address", "", "tab-copy");
+        add("Close the others here", "", "tab-others");
+        if !k.gone.is_empty() {
+            add("Bring the last one back", "Ctrl+Shift+T", "tab-back");
+        }
+        v
+    }
+    /// What is done with a tab: the one whose menu is open, or the one in front.
+    fn tab_do(&mut self, i: usize, what: &str) {
+        let Some(k) = &mut self.wins[i].rack else { return };
+        let n = k.aim.take().unwrap_or(k.at);
+        self.dirty = true;
+        if n >= crate::tabs::SPACE {
+            let s = n - crate::tabs::SPACE;
+            if what == "tab-name" {
+                k.naming = Some((n, k.spaces.get(s).cloned().unwrap_or_default()));
+                return self.tab_space(i, s);
+            }
+            if k.spaces.len() > 1 && s < k.spaces.len() {
+                k.spaces.remove(s);
+                for t in &mut k.all {
+                    t.space = if t.space == s { 0 } else { t.space - (t.space > s) as usize };
+                }
+                k.space = k.all[k.at].space;
+                cue(Cue::Paper);
+                k.save();
+            }
+            return;
+        }
+        if n >= k.all.len() {
+            return;
+        }
+        let (url, kind) = (k.all[n].url.clone(), k.all[n].kind);
+        match what {
+            "tab-close" => self.tab_close(i, n),
+            "tab-pin" | "tab-top" => {
+                let to = if what == "tab-pin" { 1 } else { 2 };
+                k.all[n].kind = if kind == to { 0 } else { to };
+                k.all[n].space = k.space;
+                cue(if kind == to { Cue::Off } else { Cue::On });
+                k.save();
+            }
+            "tab-name" => k.naming = Some((n, k.all[n].called())),
+            "tab-twice" => self.tab_new(i, &url, true),
+            "tab-sleep" => {
+                if let (Some(p), Some(b)) = (k.all[n].page.take(), &mut self.browser) {
+                    b.close(&p);
+                }
+                cue(Cue::Off);
+            }
+            "tab-space" => {
+                let to = (k.all[n].space + 1) % k.spaces.len();
+                k.all[n].space = to;
+                cue(Cue::Slide);
+                if n == k.at {
+                    k.space = to;
+                }
+                k.save();
+            }
+            "tab-copy" => {
+                self.copy(&url);
+                cue(Cue::Copy);
+                self.tell("Copied");
+            }
+            "tab-others" => {
+                let keep = k.all[n].url.clone();
+                if n != k.at {
+                    self.tab_to(i, n);
+                }
+                let Some(k) = &self.wins[i].rack else { return };
+                let (at, s) = (k.at, k.all[k.at].space);
+                let all: Vec<usize> = (0..k.all.len()).filter(|m| *m != at && k.all[*m].kind == 0 && k.all[*m].space == s).collect();
+                for m in all.into_iter().rev() {
+                    self.tab_close(i, m);
+                }
+                let _ = keep;
+            }
+            "tab-back" => {
+                if let Some((url, _)) = k.gone.pop() {
+                    self.tab_new(i, &url, true);
+                }
+            }
+            "tab-split" => {
+                if k.all.len() > 1 {
+                    self.tab_close(i, n);
+                }
+                self.open_web("Web", "web", &url);
+                if !self.tiled() {
+                    self.side_by_side();
+                }
+            }
+            _ => {}
+        }
+    }
+    /// Keys for the tabs; true if it was one.
+    fn tab_key(&mut self, i: usize, code: Code, mods: u8) -> bool {
+        let w = &mut self.wins[i];
+        let (Inside::Web(p), Some(k)) = (&mut w.inside, &mut w.rack) else { return false };
+        self.dirty = true;
+        if let Some((n, t)) = &mut k.naming {
+            match code {
+                Code::Esc => k.naming = None,
+                Code::Enter | Code::Tab => {
+                    let (n, t) = (*n, t.trim().to_string());
+                    k.naming = None;
+                    if !t.is_empty() {
+                        if n >= crate::tabs::SPACE {
+                            if let Some(s) = k.spaces.get_mut(n - crate::tabs::SPACE) {
+                                *s = t;
+                            }
+                        } else if let Some(x) = k.all.get_mut(n) {
+                            (x.title, x.named) = (t, true);
+                        }
+                        cue(Cue::On);
+                        k.save();
+                    }
+                }
+                Code::Back => _ = t.pop(),
+                Code::Char('u') if mods & keys::CTRL != 0 => t.clear(),
+                Code::Char(c) if mods & !keys::SHIFT == 0 && t.chars().count() < 40 => t.push(c),
+                _ => {}
+            }
+            return true;
+        }
+        if let Some(t) = &p.typing {
+            let most = k.hits(t, &self.visited).len();
+            match code {
+                Code::Down | Code::Up if most > 0 => {
+                    let down = code == Code::Down;
+                    k.pick = match k.pick {
+                        None => Some(if down { 0 } else { most - 1 }),
+                        Some(n) if down => (n + 1 < most).then_some(n + 1),
+                        Some(n) => n.checked_sub(1),
+                    };
+                    cue(Cue::Tick);
+                    return true;
+                }
+                Code::Enter => {
+                    if let Some(n) = k.pick {
+                        self.tab_hit(i, n);
+                        return true;
+                    }
+                }
+                Code::Esc if p.url.is_empty() && k.all.len() > 1 => {
+                    let n = k.at;
+                    self.tab_close(i, n);
+                    return true;
+                }
+                _ => k.pick = None,
+            }
+        }
+        if mods & (keys::CTRL | keys::CMD) == 0 {
+            return false;
+        }
+        let shift = mods & keys::SHIFT != 0;
+        k.aim = None;
+        match code {
+            Code::Char('t' | 'T') if shift => self.tab_do(i, "tab-back"),
+            Code::Char('T') => self.tab_do(i, "tab-back"),
+            Code::Char('t') => self.tab_new(i, "", true),
+            Code::Char('w') => self.tab_do(i, "tab-close"),
+            Code::Char('d') => self.tab_do(i, "tab-pin"),
+            Code::Char('b') => self.tab_bar(),
+            Code::Char('e') => {
+                let n = (k.space + 1) % k.spaces.len();
+                self.tab_space(i, n);
+            }
+            Code::Tab | Code::PageDown | Code::PageUp => {
+                let back = code == Code::PageUp || code == Code::Tab && shift;
+                let to = k.beside(if back { -1 } else { 1 });
+                if code != Code::Tab && shift {
+                    let at = k.at;
+                    k.carry(at, to);
+                    cue(Cue::Tick);
+                    k.save();
+                } else {
+                    self.tab_to(i, to);
+                }
+            }
+            Code::Char(c @ '1'..='9') => {
+                let v = k.shown();
+                let n = c as usize - '1' as usize;
+                if let Some(t) = if c == '9' { v.last() } else { v.get(n) }.copied() {
+                    self.tab_to(i, t);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+    /// The bar looks out while the hand is at the edge, and what nobody looked at for long goes to sleep.
+    fn tab_hand(&mut self, p: (i32, i32)) {
+        let c = &self.store.config.web;
+        if c.tabs != "hover" {
+            return;
+        }
+        let (g, wide) = (self.geo, c.tabs_wide.clamp(60, 200) as i32);
+        let at = (p.0 / g.p, p.1 / g.p);
+        let Some(i) = self.front() else { return };
+        let w = &self.wins[i];
+        let r = crate::draw::pane(w, &g, self.focus == Some(w.id));
+        let Some(k) = &mut self.wins[i].rack else { return };
+        let inside = at.1 >= r.1 && at.1 < r.1 + r.3;
+        let far = if k.right { r.0 + r.2 - at.0 } else { at.0 - r.0 };
+        let on = inside && far >= -3 && far < if k.peek { wide + 8 } else { 5 };
+        if on != k.peek {
+            k.peek = on;
+            self.dirty = true;
+        }
+    }
+    fn tabs_sleep(&mut self) {
+        let m = self.store.config.web.sleep.max(0) as u64;
+        let Some(b) = self.browser.as_mut().filter(|_| m > 0) else { return };
+        for t in self.wins.iter_mut().filter_map(|w| w.rack.as_mut()).flat_map(|k| k.all.iter_mut()) {
+            if t.used.elapsed().as_secs() > m * 60 && t.page.as_ref().is_some_and(|p| !p.sings) {
+                if let Some(p) = t.page.take() {
+                    b.close(&p);
+                    self.dirty = true;
+                }
+            }
+        }
     }
     fn open_files(&mut self, name: &str, icon: &str, dir: PathBuf) {
         self.add(name, icon, self.geo.cells(400, 236), |_, _, _| Ok(Inside::Files(Box::new(Files::new(dir)))));
@@ -734,6 +1785,21 @@ impl Desk {
             f.go(p);
             self.wins[i].name = f.name();
             return;
+        }
+        if music::is_music(&p) {
+            // it, and after it what else lies there
+            let all: Vec<_> = f.all.iter().map(|e| f.dir.join(&e.name)).filter(|p| music::is_music(p)).collect();
+            let at = all.iter().position(|q| *q == p).unwrap_or(0);
+            let songs = all.iter().map(|p| music::Song::plain(p)).collect();
+            let r = self.deck.borrow_mut().play(songs, at);
+            self.run_command("@music");
+            if let Some(Say::Tell(t)) = r {
+                self.tell(t);
+            }
+            return;
+        }
+        if crate::books::is_book(&p) {
+            return self.read_book(&p);
         }
         let (icon, path) = (e.icon, p.to_string_lossy().to_string());
         let tx = self.tx.clone();
@@ -757,15 +1823,152 @@ impl Desk {
                 .bytes()
                 .map(|b| if b.is_ascii_alphanumeric() || b"/._-~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
                 .collect();
-            return self.open_web("Web", "web", &format!("file://{url}"));
+            return self.visit(&format!("file://{url}"));
         }
         if matches!(icon, "picture" | "music") {
             return self.tell("There is nothing here that opens it");
         }
         self.edit(&p);
     }
+    /// A book from anywhere: the shelf comes, and it is opened on it.
+    fn read_book(&mut self, p: &std::path::Path) {
+        self.run_command("@books");
+        if let Some(Inside::App(a)) = self.wins.iter_mut().find(|w| w.icon == "books").map(|w| &mut w.inside) {
+            a.take(p);
+        }
+        self.dirty = true;
+    }
+    /// An ordinary Firefox with the same profile, which nobody steers, for signing in where a steered one is refused.
+    /// The pages wait meanwhile and come back when its window is closed.
+    fn sign_in(&mut self, url: &str) {
+        let c = self.store.config.web.clone();
+        let Some(program) = web::program(&c).filter(|p| crate::fox::is(p)) else { return self.tell("This needs Firefox") };
+        if self.signing.is_some() {
+            return;
+        }
+        let url = if url.is_empty() || url.starts_with("about:") { "https://accounts.google.com".into() } else { url.to_string() };
+        // those that are open are as if they had just been asked for
+        for k in self.wins.iter_mut().filter_map(|w| w.rack.as_mut()) {
+            k.all.iter_mut().for_each(|t| t.page = None);
+        }
+        for (_, p) in Self::pages(&mut self.wins) {
+            let (app, to) = (p.app, if p.url.is_empty() { p.first.clone() } else { p.url.clone() });
+            *p = Page::new(to);
+            p.app = app;
+        }
+        self.browser = None;
+        let ear = self.web_ear();
+        let g = self.geo;
+        let scale = g.ch as f32 / 16. * c.zoom.clamp(25, 400) as f32 / 100.;
+        self.browser = Some(Browser::plain(&program, &url, (g.cols * g.cw, g.rows * g.ch), scale, ear));
+        self.listen(c.sound);
+        let (_, _, w, h) = self.area();
+        self.add("Sign in", "web", (w * 9 / 10, h * 19 / 20), |d, _, _| {
+            let mut p = Page::new(url);
+            if let Some(b) = &mut d.browser {
+                b.open(p.key);
+            }
+            p.plain = true;
+            Ok(Inside::Web(Box::new(p)))
+        });
+        self.signing = self.wins.last().map(|w| w.id);
+        self.tell(if cfg!(target_os = "macos") { "Sign in in the Firefox window, then close this one" } else { "Sign in, then close this window" });
+    }
+    /// It is done: the pages come back, and know who one is.
+    fn signed(&mut self) {
+        self.signing = None;
+        self.asked_who = self.asked_who.map(|_| Instant::now());
+        self.browser = None;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            // two never share a profile
+            web::ended();
+            let _ = tx.send(Msg::Web(Ev::Json(serde_json::json!({"method": "Desk.again"}))));
+        });
+    }
+    fn web_again(&mut self) {
+        if self.signing.is_some() || self.browser.is_some() {
+            return;
+        }
+        let ids: Vec<u64> = Self::pages(&mut self.wins).iter().map(|p| p.0).collect();
+        if ids.is_empty() || !self.start_web() {
+            return;
+        }
+        for id in ids {
+            if let Some(b) = &mut self.browser {
+                b.open(id);
+            }
+        }
+        self.dirty = true;
+    }
+    /// The newest window becomes a small one in the middle, over all others.
+    fn peek(&mut self) {
+        let (x, y, w, h) = self.area();
+        let Some(i) = self.wins.len().checked_sub(1) else { return };
+        self.wins[i].loose = true;
+        self.wins[i].rack = None;
+        self.put(i, (x + w / 8, y + h / 10, w * 3 / 4, h * 4 / 5));
+    }
+    /// What can be done on a page.
+    fn web_menu(p: &Page) -> Vec<Item> {
+        let mut v = vec![];
+        let mut add = |name: &str, line: &str, what: &'static str| v.push(Item { name: name.into(), line: line.into(), icon: String::new(), what: Do::Web(what) });
+        if !p.aim.is_empty() {
+            add("Copy link", &web::short(&p.aim, 22), "link");
+            if !p.app && !p.plain {
+                add("Open in a new tab", "", "tab");
+                add("Look at it here", "a small window over this", "peek");
+            }
+            add("Open in a new window", "", "window");
+        }
+        add("Copy what is chosen", "Ctrl+C", "chosen");
+        if !p.app {
+            add("Copy this page's address", "Ctrl+Shift+C", "address");
+            add("Back", "Alt+Left", "back");
+            add("Forward", "Alt+Right", "next");
+        }
+        add("Load again", "Ctrl+R", "again");
+        if !p.plain {
+            add("Sign in here", "if it is refused", "sign");
+        }
+        v
+    }
+    fn web_do(&mut self, what: &str) {
+        let Some(i) = self.front() else { return };
+        if what.starts_with("tab-") {
+            return self.tab_do(i, what);
+        }
+        let (Inside::Web(p), Some(b)) = (&mut self.wins[i].inside, &mut self.browser) else { return };
+        let (aim, url) = (p.aim.clone(), p.url.clone());
+        match what {
+            "chosen" => b.copy(p),
+            "back" => b.back(p, -1),
+            "next" => b.back(p, 1),
+            "again" => b.reload(p),
+            "window" => self.open_web("Web", "web", &aim),
+            "tab" => self.tab_new(i, &aim, false),
+            "peek" => {
+                self.open_web("Web", "web", &aim);
+                self.peek();
+            }
+
+            "sign" => self.sign_in(&url),
+            _ => {
+                let t = if what == "link" { aim } else { url };
+                self.copy(t.strip_prefix("mailto:").unwrap_or(&t));
+                cue(Cue::Copy);
+                self.tell("Copied");
+            }
+        }
+    }
     /// What can be done with what is chosen in the folder in front, or in the folder itself.
     pub fn file_menu(&self, row: bool) -> Vec<Item> {
+        if let Some((k, n)) = self.front().and_then(|i| self.wins[i].rack.as_ref()).and_then(|k| Some((k, k.aim?))) {
+            return Self::tab_menu(k, n);
+        }
+        if let Some(Inside::Web(p)) = self.front().map(|i| &self.wins[i].inside) {
+            return Self::web_menu(p);
+        }
         let Some(Inside::Files(f)) = self.front().map(|i| &self.wins[i].inside) else { return vec![] };
         let mut v = vec![];
         let mut add = |name: &str, line: &str, what: &'static str| v.push(Item { name: name.into(), line: line.into(), icon: String::new(), what: Do::File(what) });
@@ -785,6 +1988,7 @@ impl Desk {
         }
         let Some(e) = f.all.get(f.at).filter(|_| row) else {
             add("New folder", "Ctrl+N", "new");
+            add("Open in terminal", "Ctrl+T", "here");
             if let Some(p) = paste {
                 add(&format!("Paste {p}"), "Ctrl+V", "paste");
             }
@@ -798,6 +2002,7 @@ impl Desk {
             if !e.dir {
                 add("Open in the editor", "", "edit");
             }
+            add("Open in terminal", if e.dir { "" } else { "Ctrl+T" }, if e.dir { "shell" } else { "here" });
         }
         add(&if many { format!("Copy {} things", f.picked.len()) } else { "Copy".into() }, "Ctrl+C", "copy");
         add("Cut, to move it", "Ctrl+X", "cut");
@@ -839,6 +2044,12 @@ impl Desk {
                 }
                 None => self.tell("Nothing was copied yet"),
             },
+            // the folder that is chosen, or the one that is seen
+            "shell" | "here" => {
+                let to = meant.first().filter(|_| what == "shell").cloned().unwrap_or(dir);
+                let name = to.file_name().map_or("Shell".into(), |n| n.to_string_lossy().to_string());
+                self.open_shell_in(&name, "shell", "", Some(to));
+            }
             "twice" => self.bring(meant, dir, false),
             "rename" => f.typing = f.all.get(f.at).map(|e| e.name.clone()),
             "new" => {
@@ -868,6 +2079,7 @@ impl Desk {
         }
     }
     fn thrown(&mut self, t: Result<String, String>) {
+        cue(if t.is_ok() { Cue::Paper } else { Cue::Wrong });
         if t.is_ok() && self.lively() {
             self.hops.push(("trash".into(), Instant::now()));
         }
@@ -907,11 +2119,91 @@ impl Desk {
             _ => {}
         }
     }
+    /// How much waits behind an icon.
+    pub fn badge(&self, icon: &str) -> Option<usize> {
+        let n = match icon {
+            "chat" => self.wins.iter().find(|w| w.icon == "chat").and_then(|w| w.name.strip_prefix('(')?.split(')').next()?.parse().ok()),
+            "github" => crate::github::waiting(),
+            _ => None,
+        };
+        n.filter(|n| *n > 0)
+    }
     /// What is being carried: a picture of it, and how many.
-    pub fn carried(&self) -> Option<(&'static str, usize)> {
+    pub fn carried(&self) -> Option<(String, usize)> {
+        if let Some(Held::Icon { app, on: true, .. }) = &self.held {
+            return Some((self.store.config.apps.get(app)?.icon.clone(), 1));
+        }
         let Some(Held::File(id, _, true)) = self.held else { return None };
         let Inside::Files(f) = &self.wins[self.index(id)?].inside else { return None };
-        Some((f.all.get(f.at)?.icon, f.picked.len().max(1)))
+        Some((f.all.get(f.at)?.icon.into(), f.picked.len().max(1)))
+    }
+    /// The app in the hand, which leaves its place in the dock open.
+    pub fn taken(&self) -> Option<&str> {
+        if let Some(Held::Icon { app, on: true, .. }) = &self.held { Some(app) } else { None }
+    }
+    /// The widget in the hand: its number, if it has one, what it is, and where.
+    pub fn lifted(&self) -> Option<(Option<usize>, &Widget, (i32, i32))> {
+        let Some(Held::Widget { n, w, grab, on: true, .. }) = &self.held else { return None };
+        Some((*n, w, (self.pointer.0 / self.geo.p - grab.0, self.pointer.1 / self.geo.p - grab.1)))
+    }
+    /// Which place in the dock the hand is over, if it is over the dock.
+    fn dock_spot(&self, p: (i32, i32), n: usize) -> Option<usize> {
+        let (x, y) = (p.0 / self.geo.p, p.1 / self.geo.p);
+        let (w, h) = self.geo.size();
+        let near = match self.store.config.dock.place.as_str() {
+            "left" => x < 60,
+            "right" => x > w - 60,
+            _ => y > h - 60,
+        };
+        let along = if self.store.config.dock.place == "bottom" { x } else { y };
+        let step = self.dock_step(n + 1) as f32;
+        let from = self.dock_middle() - (n + 1) as f32 * step / 2.;
+        near.then(|| (((along as f32 - from) / step).floor().max(0.) as usize).min(n))
+    }
+    /// So many fields of the control center lie beside each other.
+    pub fn across(&self) -> usize {
+        let (w, h) = self.geo.size();
+        if h < 400 && w > 340 { 3 } else { 2 }
+    }
+    pub fn dock_middle(&self) -> f32 {
+        if self.store.config.dock.place == "bottom" {
+            return self.geo.size().0 as f32 / 2.;
+        }
+        let bar = 2 * self.geo.ch / self.geo.p;
+        (bar + (self.geo.size().1 - bar) / 2) as f32
+    }
+    /// So much room has each icon: less, when there are many.
+    pub fn dock_step(&self, n: usize) -> i32 {
+        let side = self.store.config.dock.place != "bottom";
+        let (w, h) = self.geo.size();
+        let room = if side { h - 2 * self.geo.ch / self.geo.p } else { w };
+        let fits = (room - 20) / n.max(1) as i32;
+        // made of characters, everything stands on their edges
+        if self.geo.pixels || fits >= 42 { fits.clamp(25, 42) } else { (fits / 4 * 4).clamp(20, 40) }
+    }
+    /// Where the icons want to stand: from the middle of the dock.
+    fn dock_spots(&self) -> Vec<(String, f32)> {
+        let apps = self.dock_apps();
+        let n = apps.len();
+        let step = self.dock_step(n) as f32;
+        let gap = if apps.last().is_some_and(|a| self.store.config.apps.get(a).is_some_and(|a| a.command == "@trash")) { 8. } else { 0. };
+        let first = -(n as f32 * step + gap) / 2.;
+        apps.into_iter().enumerate().map(|(i, a)| (a, first + i as f32 * step + if i + 1 == n { gap } else { 0. })).collect()
+    }
+    /// They move aside for the one that is carried over them.
+    fn spread(&mut self) {
+        let to = self.dock_spots();
+        let keep = if self.lively() && !self.spots.is_empty() { (-self.spotted.elapsed().as_secs_f32().min(0.05) / 0.05).exp() } else { 0. };
+        self.spotted = Instant::now();
+        let old = std::mem::take(&mut self.spots);
+        self.spots = to
+            .into_iter()
+            .map(|(a, x)| {
+                let was = old.iter().find(|o| o.0 == a).map_or(x, |o| o.1);
+                let now = x + (was - x) * keep;
+                (a, if (now - x).abs() < 0.5 { x } else { now })
+            })
+            .collect();
     }
     /// The folder that lies there.
     fn target(&self, a: &Act) -> Option<PathBuf> {
@@ -954,12 +2246,15 @@ impl Desk {
         self.bring(all, to, !copy);
     }
     fn edit(&mut self, p: &std::path::Path) {
-        let editor = self.store.config.apps.get("c-editor").map_or("${EDITOR:-vi}".into(), |a| a.command.clone());
+        let editor = self.store.config.apps.get("c-editor").map_or("desk edit".into(), |a| a.command.clone());
         let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
         let quoted = p.to_string_lossy().replace('\'', "'\\''");
         self.open_shell(&name, "editor", &format!("{editor} '{quoted}'"));
     }
     fn files_key(&mut self, i: usize, code: Code, mods: u8) {
+        if matches!(code, Code::Up | Code::Down | Code::Left | Code::Right | Code::Home | Code::End) {
+            cue(Cue::Tick);
+        }
         let Inside::Files(f) = &mut self.wins[i].inside else { return };
         self.dirty = true;
         if let Some(t) = &mut f.typing {
@@ -983,6 +2278,7 @@ impl Desk {
                 'x' => "cut",
                 'v' => "paste",
                 'd' => "twice",
+                't' => "here",
                 'n' => "new",
                 'a' => "all",
                 _ => "",
@@ -1026,9 +2322,15 @@ impl Desk {
         }
     }
     fn web_key(&mut self, i: usize, code: Code, mods: u8) {
+        if self.tab_key(i, code, mods) {
+            return;
+        }
         let search = self.store.config.web.search.clone();
         let (Inside::Web(p), Some(b)) = (&mut self.wins[i].inside, &mut self.browser) else { return };
         self.dirty = true;
+        if matches!(code, Code::Char('c' | 'C')) && mods & (keys::CTRL | keys::CMD) != 0 && mods & keys::SHIFT != 0 {
+            return self.web_do("address");
+        }
         let Some(t) = &mut p.typing else { return b.key(p, code, mods) };
         match code {
             Code::Esc => p.typing = None,
@@ -1052,13 +2354,6 @@ impl Desk {
             .any(|w| matches!(&w.inside, Inside::Shell(t) if t.holding()))
     }
     pub fn overdue(&mut self) {
-        if let Some(Held::Icon(n, t)) = self.held {
-            if t.elapsed().as_millis() > 450 {
-                self.held = Some(Held::Other);
-                self.mode = Mode::Icon { n, at: 0 };
-                self.dirty = true;
-            }
-        }
         for w in &mut self.wins {
             if let Inside::Files(f) = &mut w.inside {
                 self.dirty |= f.poll();
@@ -1072,8 +2367,13 @@ impl Desk {
         if self.blink.due() {
             self.dirty |= self.loading() || (self.swell > 0. && self.swell_to() == 0.);
             if let Some(b) = &mut self.browser {
-                Self::pages(&mut self.wins).into_iter().for_each(|(_, p)| b.nudge(p));
+                for (_, p) in Self::pages(&mut self.wins).into_iter().filter(|p| !p.1.back) {
+                    b.nudge(p);
+                    self.dirty |= p.settle();
+                }
             }
+            self.tabs_sleep();
+            self.wings_tick();
         }
         for w in &mut self.wins {
             if let Inside::Shell(t) = &mut w.inside {
@@ -1100,11 +2400,17 @@ impl Desk {
         } else {
             0
         };
-        match d.place.as_str() {
+        let (x, y, w, h) = match d.place.as_str() {
             "left" => (n, 2, g.cols - n, g.rows - 2),
             "right" => (0, 2, g.cols - n, g.rows - 2),
             _ => (0, 2, g.cols, g.rows - 2 - n),
+        };
+        let on = self.wings.on[self.space.min(3)];
+        if self.staged() && self.wins.iter().any(|v| !v.hidden && v.space == self.space && v.wing != on) {
+            let room = (crate::wings::WIDE * g.p + g.cw - 1) / g.cw;
+            return (if self.store.config.windows.stage_at == "right" { x } else { x + room }, y, w - room, h);
         }
+        (x, y, w, h)
     }
 
     /// Puts a window somewhere, as large as it must be and never out of reach.
@@ -1115,7 +2421,7 @@ impl Desk {
         let from = (from.0 + w0.off.0 / g.p, from.1 + w0.off.1 / g.p, from.2, from.3);
         let win = &mut self.wins[i];
         let (lw, lh) = win.least(&self.geo);
-        let (lw, lh) = if self.store.config.windows.layout == "tiles" {
+        let (lw, lh) = if self.store.config.windows.layout == "tiles" && !win.loose {
             (10, 5)
         } else {
             (lw, lh)
@@ -1136,9 +2442,120 @@ impl Desk {
         }
     }
 
+    /// The apps are others now.
+    pub fn refreshed(&mut self) {
+        self.configured();
+    }
+    /// An icon jumps for joy.
+    pub fn hop(&mut self, icon: &str) {
+        if self.lively() {
+            self.hops.push((icon.into(), Instant::now()));
+        }
+    }
+    pub fn close_all_of(&mut self, a: &crate::config::App) {
+        let all: Vec<u64> = self.wins.iter().filter(|w| w.icon == a.icon).map(|w| w.id).collect();
+        for id in all {
+            self.close(id);
+        }
+    }
+    pub fn staged(&self) -> bool {
+        self.store.config.windows.stage && !self.tiled() && self.geo.pixels
+    }
+    /// Those that wait beside the stage, in groups, the last used one first; the last of each is on top.
+    pub fn waiting(&self) -> Vec<(u64, Vec<usize>)> {
+        let mut v: Vec<(u64, Vec<usize>)> = vec![];
+        if !self.staged() {
+            return v;
+        }
+        for (i, w) in self.wins.iter().enumerate().rev().filter(|(_, w)| !w.hidden && w.space == self.space && w.wing != self.wings.on[self.space.min(3)]) {
+            match v.iter_mut().find(|g| g.0 == w.wing) {
+                Some(g) => g.1.insert(0, i),
+                None => v.push((w.wing, vec![i])),
+            }
+        }
+        v.truncate(self.store.config.windows.stage_most.clamp(1, 12) as usize);
+        v
+    }
+    /// Where the hand has one that is carried, in our pixels.
+    pub fn wing_held(&self, group: u64) -> Option<(i32, i32)> {
+        match self.held {
+            Some(Held::Wing { group: g, on: true, .. }) if g == group => Some((self.pointer.0 / self.geo.p, self.pointer.1 / self.geo.p)),
+            _ => None,
+        }
+    }
+    /// A small picture of a window for the side.
+    fn wing_look(&mut self, i: usize) {
+        let s = crate::wings::shrink(&crate::draw::snap(self, i).0, self.geo.p);
+        let id = self.wins[i].id;
+        let new = self.wings.seen.get(&id).is_none_or(|o| o.0.dots != s.dots);
+        self.wings.seen.insert(id, (s, Instant::now()));
+        self.dirty |= new;
+    }
+    /// Another group comes into the middle, the one that is there goes to the side.
+    fn enter(&mut self, group: u64) {
+        let n = self.space.min(3);
+        if self.wings.on[n] == group {
+            return;
+        }
+        let all = self.waiting();
+        let from = all.iter().position(|g| g.0 == group).map(|k| crate::wings::place(self, k, all.len()));
+        let leave = self.here();
+        for i in &leave {
+            self.wing_look(*i);
+        }
+        let was = std::mem::replace(&mut self.wings.on[n], group);
+        let all = self.waiting();
+        if let Some(k) = all.iter().position(|g| g.0 == was) {
+            let to = crate::wings::place(self, k, all.len());
+            for i in leave {
+                self.ghost(i, Go::Hide(to, false));
+            }
+        }
+        let (ax, ay, aw, ah) = self.area();
+        for i in self.here() {
+            let (id, (x, y, w, h)) = (self.wins[i].id, self.wins[i].place());
+            if let Some(r) = from {
+                self.come(id, Way::Place, r);
+            }
+            if x < ax || x + w > ax + aw {
+                let w = w.min(aw - 2);
+                self.put(i, (ax + (aw - w) / 2, y.min(ay + (ah - h).max(0)), w, h));
+            }
+        }
+        (self.focus, self.dirty) = (None, true);
+    }
+    /// The stage is never empty while something waits, and of what waits there is a picture.
+    fn wings_settle(&mut self) {
+        if !self.staged() {
+            return;
+        }
+        if self.here().is_empty() {
+            if let Some(g) = self.waiting().first().map(|g| g.0) {
+                self.enter(g);
+            }
+        }
+        let new: Vec<usize> = self.waiting().into_iter().flat_map(|g| g.1).filter(|i| !self.wings.seen.contains_key(&self.wins[*i].id)).collect();
+        for i in new {
+            self.wing_look(i);
+        }
+        let ids: Vec<u64> = self.wins.iter().map(|w| w.id).collect();
+        self.wings.seen.retain(|i, _| ids.contains(i));
+    }
+    /// What waits goes on, and its picture with it: one after the other, now and then.
+    fn wings_tick(&mut self) {
+        let old = self.waiting().into_iter().flat_map(|g| g.1).filter(|i| matches!(self.wins[*i].inside, Inside::Shell(_) | Inside::App(_) | Inside::Machine));
+        let old = old.max_by_key(|i| self.wings.seen.get(&self.wins[*i].id).map_or(99, |s| s.1.elapsed().as_secs()));
+        if let Some(i) = old.filter(|i| self.wings.seen.get(&self.wins[*i].id).is_none_or(|s| s.1.elapsed().as_secs() >= 3)) {
+            self.wing_look(i);
+        }
+    }
+    fn at_side(&self, p: (i32, i32)) -> bool {
+        let (x, w) = (p.0 / self.geo.p, self.canvas.w);
+        if self.store.config.windows.stage_at == "right" { x > w - crate::wings::WIDE } else { x < crate::wings::WIDE }
+    }
     pub fn here(&self) -> Vec<usize> {
         (0..self.wins.len())
-            .filter(|i| !self.wins[*i].hidden && self.wins[*i].space == self.space)
+            .filter(|i| !self.wins[*i].hidden && self.wins[*i].space == self.space && (!self.staged() || self.wins[*i].wing == self.wings.on[self.space.min(3)]))
             .collect()
     }
     pub fn front(&self) -> Option<usize> {
@@ -1151,15 +2568,20 @@ impl Desk {
         if let Some(i) = self.index(id) {
             let mut w = self.wins.remove(i);
             if w.hidden {
+                cue(Cue::Show);
                 w.hidden = false;
                 self.ghosts.retain(|g| matches!(g.go, Go::Fade(..)));
                 self.come(w.id, Way::Show, self.icon_at(&w.icon));
             }
             self.to_space(w.space);
+            let wing = w.wing;
             if self.focus.is_some_and(|f| f != w.id) {
                 self.focus = None;
             }
             self.wins.push(w);
+            if self.staged() {
+                self.enter(wing);
+            }
             self.fit_focus();
         }
     }
@@ -1202,7 +2624,7 @@ impl Desk {
             let state = if w.hidden { "hidden".into() } else if w.space != self.space { format!("space {}", w.space + 1) } else { String::new() };
             add(w.name.chars().take(26).collect(), &state, Do::Window(w.id));
         }
-        let one = matches!(a.command.as_str(), "@settings" | "@machine" | "@notes" | "@calendar" | "@reminders" | "@weather"); // of these there is never a second
+        let one = alone(&a.command);
         if !one || wins.is_empty() {
             add(if wins.is_empty() { format!("Open {}", a.name) } else { "New window".into() }, "", Do::New(id.clone()));
         }
@@ -1214,8 +2636,13 @@ impl Desk {
         add(if side { "Move up" } else { "Move left" }.into(), "", Do::Shift(id.clone(), -1));
         add(if side { "Move down" } else { "Move right" }.into(), "", Do::Shift(id.clone(), 1));
         add("Take out of the dock".into(), "", Do::Off(id.clone()));
+        if id.starts_with("x-") || crate::store::WARES.iter().any(|w| w.id == id) {
+            add("Remove from this desktop".into(), "", Do::Away(id.clone()));
+        }
         if id == "d-web" {
             add("Web settings".into(), "", Do::Page(5, 0));
+        } else if a.command == "@music" {
+            add("Sound settings".into(), "", Do::Page(8, 0));
         } else if a.icon == "shell" {
             add("Shell settings".into(), "", Do::Page(4, 0));
         }
@@ -1237,8 +2664,14 @@ impl Desk {
     /// As many as there is room for; the last one always.
     pub fn dock_apps(&self) -> Vec<String> {
         let (mut v, side) = (self.dock_all(), self.store.config.dock.place != "bottom");
+        if let Some(Held::Icon { app, on: true, to, .. }) = &self.held {
+            v.retain(|a| a != app);
+            if let Some(k) = to {
+                v.insert((*k).min(v.len()), app.clone());
+            }
+        }
         let room = if side { self.canvas.h - 2 * self.geo.ch / self.geo.p } else { self.canvas.w };
-        let fit = ((room - 14) / 42).max(0) as usize;
+        let fit = ((room - 20) / if self.canvas.plain() { 42 } else { 25 }).max(0) as usize;
         if fit > 1 && v.len() > fit {
             v.drain(fit - 1..v.len() - 1);
         }
@@ -1246,7 +2679,7 @@ impl Desk {
     }
     fn dock_all(&self) -> Vec<String> {
         let c = &self.store.config;
-        let mut v: Vec<String> = c.apps.iter().filter(|(_, a)| a.dock).map(|(k, _)| k.clone()).collect();
+        let mut v: Vec<String> = c.apps.iter().filter(|(_, a)| a.dock && a.on).map(|(k, _)| k.clone()).collect();
         v.sort_by_key(|k| c.dock.order.iter().position(|o| o == k).unwrap_or(99)); // the rest as it was
         v
     }
@@ -1259,18 +2692,33 @@ impl Desk {
         size: (i32, i32),
         make: impl FnOnce(&mut Desk, u64, (i32, i32)) -> Result<Inside, String>,
     ) {
+        let floats = self.store.config.tiles.float.iter().any(|f| f == icon);
+        let before = self.front().map(|i| self.wins[i].id);
+        if self.tiled() && !floats {
+            self.make_room();
+        }
         let (ax, ay, aw, ah) = self.area();
         let how = self.store.config.windows.opens.clone();
         let (w, h) = (size.0.min(aw - 2), size.1.min(ah - 1));
         let n = self.here().len() as i32;
         let steps = ((ah - h - 1) / 2).max(1);
-        let (x, y) = (ax + 2 + (n * 4) % (aw - w).max(1), ay + 1 + (n % steps) * 2);
+        let (mut x, mut y) = (ax + 2 + (n * 4) % (aw - w).max(1), ay + 1 + (n % steps) * 2);
+        if how == "center" || floats {
+            (x, y) = (ax + (aw - w) / 2, ay + (ah - h) / 2);
+            // never quite over another one
+            let taken = |x: i32, y: i32| !self.staged() && self.here().iter().any(|i| (self.wins[*i].x, self.wins[*i].y) == (x, y));
+            while taken(x, y) && x + w + 2 < ax + aw && y + h + 1 < ay + ah {
+                (x, y) = (x + 2, y + 1);
+            }
+        }
         self.ids += 1;
         let id = self.ids;
         match make(self, id, (w - 2, h - 3)) {
             Err(e) => self.tell(e),
             Ok(inside) => {
+                cue(Cue::Open);
                 let (name, icon) = (name.to_string(), icon.to_string());
+                let icon_of = icon.clone();
                 self.come(id, Way::Open, self.icon_at(&icon));
                 if self.lively() {
                     self.hops.push((icon.clone(), Instant::now()));
@@ -1287,17 +2735,27 @@ impl Desk {
                     h,
                     off: (0, 0),
                     slot: id,
+                    loose: self.store.config.tiles.float.contains(&icon_of),
                     space: self.space,
+                    rack: None,
+                    wing: id,
                     hidden: false,
                     before: None,
                     squeezed: None,
                     since: Instant::now(),
                 });
+                if self.staged() {
+                    self.enter(id);
+                }
                 let i = self.wins.len() - 1;
                 self.put(i, (x, y, w, h));
                 self.focus = None;
                 self.settle();
-                if shell && how == "side" {
+                if self.tiled() {
+                    if let Some(b) = before.filter(|_| !floats && !self.store.config.tiles.front) {
+                        self.raise(b);
+                    }
+                } else if shell && how == "side" {
                     self.side_by_side();
                 } else if shell && how == "full" {
                     self.full(id);
@@ -1315,11 +2773,29 @@ impl Desk {
             "@files" => self.open_files(&a.name, &a.icon, files::home()),
             "@trash" => self.open_files(&a.name, &a.icon, files::trash()),
             "@web" => {
-                let to = self.store.config.web.start.clone();
-                self.open_web(&a.name, &a.icon, &to);
+                self.open_browser(&a.name, &a.icon);
+            }
+            "@whatsapp" => {
+                if let Some(id) = self.wins.iter().find(|w| w.icon == a.icon).map(|w| w.id) {
+                    return self.raise(id);
+                }
+                if !self.geo.pixels {
+                    return self.tell("WhatsApp needs a terminal that shows pictures");
+                }
+                self.open_web(&a.name, &a.icon, "https://web.whatsapp.com/");
+            }
+            // a website that is a program here
+            c if c.starts_with("https://") || c.starts_with("http://") => {
+                if let Some(id) = self.wins.iter().find(|w| matches!(&w.inside, Inside::Web(p) if p.app && p.first == c)).map(|w| w.id) {
+                    return self.raise(id);
+                }
+                if !self.geo.pixels {
+                    return self.tell(format!("{} needs a terminal that shows pictures", a.name));
+                }
+                self.open_web(&a.name, if a.icon == "web" { "program" } else { &a.icon }, c);
             }
             // of these there is one
-            "@machine" | "@notes" | "@calendar" | "@reminders" | "@weather" => {
+            c if alone(c) => {
                 if let Some(id) = self.wins.iter().find(|w| w.icon == a.icon).map(|w| w.id) {
                     return self.raise(id);
                 }
@@ -1328,6 +2804,19 @@ impl Desk {
                     "@notes" => ((380, 230), Inside::App(Box::new(Notes::new(apps::home().join("notes"))))),
                     "@calendar" => ((440, 244), Inside::App(Box::new(Calendar::new(self.book.clone())))),
                     "@reminders" => ((230, 230), Inside::App(Box::new(Reminders::new(self.book.clone())))),
+                    "@music" => {
+                        let c = &self.store.config.sound.folder;
+                        let dir = c.strip_prefix("~/").map_or(PathBuf::from(c), |r| files::home().join(r));
+                        ((420, 236), Inside::App(Box::new(Music::new(self.deck.clone(), dir, self.wake()))))
+                    }
+                    "@colors" => ((480, 276), Inside::App(Box::new(crate::colors::Colors::new()))),
+                    "@tiling" => ((500, 318), Inside::App(Box::new(crate::tiles::Tiling::default()))),
+                    "@claude" => ((470, 290), Inside::App(Box::new(crate::talk::Talk::new(crate::talk::Who::Claude, self.wake())))),
+                    "@opencode" => ((470, 290), Inside::App(Box::new(crate::talk::Talk::new(crate::talk::Who::Open, self.wake())))),
+                    "@books" => ((470, 290), Inside::App(Box::new(crate::books::Books::new(self.wake())))),
+                    "@store" => ((440, 270), Inside::App(Box::new(crate::store::Shop::new()))),
+                    "@github" => ((450, 260), Inside::App(Box::new(crate::github::GitHub::new(self.wake())))),
+                    "@spotify" => ((450, 250), Inside::App(Box::new(crate::spotify::Spotify::new(self.spot.clone(), self.wake())))),
                     _ => ((320, 270), Inside::App(Box::new(Weather::new(self.sky.clone())))),
                 };
                 let size = self.geo.cells(size.0, size.1);
@@ -1338,6 +2827,9 @@ impl Desk {
         }
     }
     pub fn open_shell(&mut self, name: &str, icon: &str, command: &str) {
+        self.open_shell_in(name, icon, command, None);
+    }
+    fn open_shell_in(&mut self, name: &str, icon: &str, command: &str, dir: Option<PathBuf>) {
         let size = (
             (self.geo.cols * 6 / 10).max(60),
             (self.geo.rows * 6 / 10).max(16),
@@ -1345,7 +2837,7 @@ impl Desk {
         let command = command.to_string();
         self.add(name, icon, size, move |d, id, inner| {
             let tx = d.tx.clone();
-            Shell::start(&command, &d.store.config.shell, inner, move |b| {
+            Shell::start(&command, dir.as_deref(), &d.store.config.shell, inner, move |b| {
                 tx.send(Msg::Shell(id, b)).is_ok()
             })
             .map(|s| Inside::Shell(Box::new(s)))
@@ -1381,12 +2873,23 @@ impl Desk {
 
     fn close(&mut self, id: u64) {
         if let Some(i) = self.index(id) {
+            cue(Cue::Close);
             self.ghost(i, Go::Close);
             let w = self.wins.remove(i);
+            if self.signing == Some(id) {
+                self.signed();
+            }
             if let (Inside::Web(p), Some(b)) = (&w.inside, &mut self.browser) {
                 b.close(p);
+                for t in w.rack.iter().flat_map(|k| &k.all) {
+                    t.page.iter().for_each(|p| b.close(p));
+                }
+                if let Some(k) = &w.rack {
+                    k.save();
+                }
                 if Self::pages(&mut self.wins).is_empty() {
                     self.browser = None;
+                    std::thread::spawn(|| sound::hear(false));
                 }
             }
             self.held = None;
@@ -1398,6 +2901,7 @@ impl Desk {
     }
     fn hide(&mut self, id: u64) {
         if let Some(i) = self.index(id) {
+            cue(Cue::Hide);
             let to = self.icon_at(&self.wins[i].icon);
             self.ghost(i, Go::Hide(to, self.store.config.dock.place == "bottom"));
             self.wins[i].hidden = true;
@@ -1437,22 +2941,14 @@ impl Desk {
         if n == 0 {
             return;
         }
-        let (x, y, w, h) = self.area();
         let mut all = all;
         all.sort_by_key(|i| self.wins[*i].slot); // each keeps its place, whichever is in front
-        let across = (1..=n).find(|c| c * c >= n).unwrap_or(1);
-        let down = (n + across - 1) / across;
-        for (k, i) in all.into_iter().enumerate() {
-            let (cx, cy) = (k as i32 % across, k as i32 / across);
-            let in_row = if cy == down - 1 {
-                n - cy * across
-            } else {
-                across
-            };
-            let (x0, x1) = (w * cx / in_row, w * (cx + 1) / in_row);
-            let (y0, y1) = (h * cy / down, h * (cy + 1) / down);
-            self.wins[i].before = None;
-            self.put(i, (x + x0, y + y0, x1 - x0, y1 - y0));
+        let ids: Vec<u64> = all.iter().map(|i| self.wins[*i].id).collect();
+        for (id, r) in Node::laid("grid", &ids, 0.5).map_or(vec![], |t| t.places(self.area(), 0)) {
+            if let Some(i) = self.index(id) {
+                self.wins[i].before = None;
+                self.put(i, r);
+            }
         }
     }
 
@@ -1500,8 +2996,18 @@ impl Desk {
             }
             ("menu", _) => self.mode = Mode::Menu { open: 0, at: 0 },
             ("control", _) => self.mode = Mode::Control { at: 0 },
+            ("hear", _) => self.sound_afar(),
+            ("widgets", _) => self.mode = Mode::Gallery { at: 0 },
+            ("play", _) => self.media_do("toggle"),
             ("dock", _) => self.mode = Mode::Dock { at: 0 },
             ("new", _) => self.run_app("b-shell"),
+            ("next" | "previous", Some(_)) if !self.waiting().is_empty() => {
+                let all = self.waiting();
+                let g = if id == "next" { all.last() } else { all.first() };
+                if let Some(i) = g.and_then(|g| g.1.last()) {
+                    self.raise(self.wins[*i].id);
+                }
+            }
             ("next" | "previous", Some(_)) => {
                 let all = self.here();
                 if id == "next" {
@@ -1534,6 +3040,23 @@ impl Desk {
                 };
                 self.set("windows.layout", to.into());
             }
+            ("stage", _) => {
+                let to = !self.store.config.windows.stage;
+                if to && self.tiled() {
+                    self.set("windows.layout", "free".into());
+                }
+                cue(if to { Cue::On } else { Cue::Off });
+                self.set("windows.stage", to.into());
+            }
+            ("tiling", _) => self.run_app("d5c-tiling"),
+            ("below" | "beside", _) => {
+                self.once = crate::tiles::Side::of(if id == "below" { "below" } else { "right" });
+                self.open_shell("Shell", "shell", "");
+                self.once = None;
+            }
+            ("turn", Some(w)) => self.reshape(|t| t.turn(w)),
+            ("even", _) => self.reshape(|t| t.even()),
+            ("float", Some(w)) => self.loosen(w),
             ("arrange", Some(_)) => {
                 self.mode = Mode::Arrange;
                 self.tell("Arrows move, Shift + arrows size, Enter ends");
@@ -1577,13 +3100,14 @@ impl Desk {
                         .filter(|_| s.starts_with("send"))
                     {
                         self.wins[i].space = n - 1;
+                        self.settle();
                         self.tell(format!("Now in space {n}"));
                     }
                 }
             }
         }
     }
-    fn set(&mut self, path: &str, v: toml::Value) {
+    pub fn set(&mut self, path: &str, v: toml::Value) {
         self.store.set(path, v);
         self.configured();
     }
@@ -1644,6 +3168,16 @@ impl Desk {
                 }
             }
             Do::File(what) => self.file_do(what),
+            Do::Widget(n, what) => self.widget_do(n, what),
+            Do::Tile(n, what) => self.tile_do(n, what),
+            Do::Web(what) => self.web_do(what),
+            Do::Away(id) => self.shop_drop(&id),
+            Do::Line => {
+                let mut all = self.store.config.widgets.all();
+                all.iter_mut().for_each(|w| (w.x, w.y) = (-1, -1));
+                self.lay(all);
+            }
+            Do::Other(..) => {}
             Do::Off(app) => {
                 self.set(&format!("apps.{app}.dock"), false.into());
                 self.tell("It is still in the search, and in the settings of the dock");
@@ -1654,6 +3188,101 @@ impl Desk {
                 &format!("{c}; printf '\\n[done: Enter closes]'; read _"),
             ),
         }
+    }
+
+    /// Writes down which widgets there are.
+    fn lay(&mut self, all: Vec<Widget>) {
+        if all.is_empty() {
+            // nothing at all is not the same as never changed
+            for k in ["weather", "calendar", "reminders", "machine"] {
+                self.store.set(&format!("widgets.{k}"), false.into());
+            }
+        }
+        if !self.store.config.widgets.show {
+            self.store.set("widgets.show", true.into());
+        }
+        if let Ok(v) = toml::Value::try_from(all) {
+            self.set("widgets.items", v);
+        }
+        (self.under, self.dirty) = (None, true);
+    }
+    fn widget_do(&mut self, n: usize, what: &str) {
+        let mut all = self.store.config.widgets.all();
+        let Some(w) = all.get_mut(n) else { return };
+        match what {
+            "open" => return self.run_command(crate::widgets::of(&w.kind).2),
+            "words" => {
+                self.mode = Mode::Ask { n, text: w.text.clone() };
+                return;
+            }
+            "s" | "m" | "l" => w.size = what.into(),
+            "glass" | "solid" | "none" => w.back = what.into(),
+            "line" => (w.x, w.y) = (-1, -1),
+            "cat" | "ghost" => w.text = what.into(),
+            "away" => {
+                if let Some(r) = crate::widgets::places(self).into_iter().find(|p| p.0 == n).map(|p| p.1).filter(|_| self.lively()) {
+                    self.sparks.push((((r.0 + r.2 / 2) * self.geo.p, (r.1 + r.3 / 2) * self.geo.p), Instant::now()));
+                }
+                all.remove(n);
+            }
+            _ => {}
+        }
+        self.lay(all);
+    }
+    /// What the other button offers on the desktop, or on one of its widgets.
+    pub fn desk_menu(&self, n: Option<usize>) -> Vec<Item> {
+        let mut v = vec![];
+        let mut add = |name: &str, line: &str, what: Do| v.push(Item { name: name.into(), line: line.into(), icon: String::new(), what });
+        let all = self.store.config.widgets.all();
+        let Some((n, w)) = n.and_then(|n| Some((n, all.get(n)?))) else {
+            let wd = &self.store.config.widgets;
+            add("Add a widget", &self.combo("widgets"), Do::Command("widgets"));
+            add(if wd.show { "Hide the widgets" } else { "Show the widgets" }, "", Do::Set("widgets.show", (!wd.show).to_string()));
+            if all.iter().any(|w| w.x >= 0) {
+                add("Widgets in line", "", Do::Line);
+            }
+            add("Next wallpaper", "", Do::Set("wallpaper", "next".into()));
+            add("Next color", &self.combo("color"), Do::Command("color"));
+            add(if self.store.config.paper() { "Night" } else { "Paper" }, &self.combo("look"), Do::Command("look"));
+            add("New shell", &self.combo("new"), Do::Command("new"));
+            add("Settings", &self.combo("settings"), Do::Command("settings"));
+            return v;
+        };
+        let k = crate::widgets::of(&w.kind);
+        let on = |b: bool| if b { "on" } else { "" };
+        if !k.2.is_empty() {
+            add(&format!("Open {}", k.1), "", Do::Widget(n, "open"));
+        }
+        match k.0 {
+            "note" => add("Write on it", "", Do::Widget(n, "words")),
+            "picture" => add("Which picture", "", Do::Widget(n, "words")),
+            "pet" => {
+                add("A cat", on(w.text != "ghost"), Do::Widget(n, "cat"));
+                add("A ghost", on(w.text == "ghost"), Do::Widget(n, "ghost"));
+            }
+            "weather" => {
+                let f = self.store.config.widgets.unit == "f";
+                add(if f { "In Celsius" } else { "In Fahrenheit" }, "", Do::Set("widgets.unit", if f { "c" } else { "f" }.into()));
+            }
+            "clock" => {
+                let h = self.store.config.bar.clock == "12";
+                add(if h { "24 hours" } else { "12 hours" }, "", Do::Set("bar.clock", if h { "24" } else { "12" }.into()));
+            }
+            "music" => add("Play or pause", &self.combo("play"), Do::Command("play")),
+            _ => {}
+        }
+        for (s, t) in [("s", "Small"), ("m", "Medium"), ("l", "Large")] {
+            add(t, on(w.size == s), Do::Widget(n, s));
+        }
+        for (s, t) in [("glass", "On glass"), ("solid", "On a card"), ("none", "On nothing")] {
+            add(t, on(w.back == s), Do::Widget(n, s));
+        }
+        if w.x >= 0 {
+            add("Back in line", "", Do::Widget(n, "line"));
+        }
+        add("Take it away", "", Do::Widget(n, "away"));
+        add("Add another", "", Do::Command("widgets"));
+        v
     }
 
     /// The menus: name, and its rows. The keys beside them are looked up.
@@ -1704,7 +3333,7 @@ impl Desk {
             (
                 "Window",
                 cmd(&[
-                    "new", "next", "full", "focus", "left", "right", "side", "tiles", "arrange",
+                    "new", "next", "full", "focus", "left", "right", "side", "stage", "tiles", "tiling", "arrange",
                     "larger", "smaller", "plain", "hide", "close",
                 ]),
             ),
@@ -1718,7 +3347,7 @@ impl Desk {
         ]
     }
     /// The control center's fields; `icon` says "on".
-    pub fn controls(&self) -> Vec<Item> {
+    fn all_controls(&self) -> Vec<Control> {
         let c = &self.store.config;
         let l = c.look();
         let name = |all: Vec<(String, String)>, id: &str| {
@@ -1730,33 +3359,38 @@ impl Desk {
             .iter()
             .map(|w| (w.0.into(), w.1.into()))
             .collect();
-        let f = |n: &str, line: String, on: bool, what: Do| Item {
-            name: n.into(),
-            line,
-            icon: if on { "on" } else { "" }.into(),
-            what,
+        let f = |id: &'static str, n: &str, line: String, on: bool, what: Do| Control {
+            id,
+            wide: id == "hear" || c.center.size == "expanded",
+            it: Item { name: n.into(), line, icon: if on { "on" } else { "" }.into(), what },
         };
+        let (ears, speaker) = sound::ears();
         let tiles = c.windows.layout == "tiles";
         vec![
+            f("hear", "Hear it here", if ears > 0 { "Plays there" } else if speaker { "Speakers" } else { "Copy the link" }.into(), ears > 0, Do::Command("hear")),
             f(
+                "look",
                 "Look",
                 if c.paper() { "Paper" } else { "Night" }.into(),
                 c.paper(),
                 Do::Command("look"),
             ),
             f(
+                "color",
                 "Color",
-                name(c.colors(), &l.color),
+                small(&c.color_name(&l.color)),
                 false,
-                Do::Command("color"),
+                Do::App("d5b-colors".into()),
             ),
             f(
+                "wallpaper",
                 "Wallpaper",
                 name(walls, &l.wallpaper),
                 false,
                 Do::Set("wallpaper", "next".into()),
             ),
             f(
+                "dock",
                 "Dock",
                 name(
                     vec![
@@ -1778,49 +3412,188 @@ impl Desk {
                 ),
             ),
             f(
+                "tiles",
                 "Tiles",
                 if tiles { "On" } else { "Off" }.into(),
                 tiles,
                 Do::Command("tiles"),
             ),
-            f("Focus", "One window".into(), false, Do::Command("focus")),
+            f("stage", "Stage", if c.windows.stage { "On" } else { "Off" }.into(), c.windows.stage, Do::Command("stage")),
             f(
+                "focus",
+                "Focus", "One window".into(), false, Do::Command("focus")),
+            f(
+                "lines",
                 "Screen lines",
                 if l.lines { "On" } else { "Off" }.into(),
                 l.lines,
                 Do::Set("lines", (!l.lines).to_string()),
             ),
             f(
+                "glass",
                 "Glass",
                 match l.glass.as_str() { "off" => "Off", "all" => "Everything", _ => "Bar and menus" }.into(),
                 l.glass != "off",
                 Do::Set("glass", match l.glass.as_str() { "off" => "panels", "panels" => "all", _ => "off" }.into()),
             ),
             f(
+                "motion",
                 "Animations",
                 if c.windows.zoom { "On" } else { "Off" }.into(),
                 c.windows.zoom,
                 Do::Set("windows.zoom", (!c.windows.zoom).to_string()),
             ),
             f(
+                "widgets",
                 "Widgets",
                 if c.widgets.show { "On" } else { "Off" }.into(),
                 c.widgets.show,
                 Do::Set("widgets.show", (!c.widgets.show).to_string()),
             ),
             f(
+                "clock",
                 "Clock",
                 match c.bar.clock.as_str() { "12" => "12 hours", "off" => "None", _ => "24 hours" }.into(),
                 false,
                 Do::Set("bar.clock", if c.bar.clock == "24" { "12" } else { "24" }.into()),
             ),
             f(
+                "settings",
                 "Settings",
                 "All of them".into(),
                 false,
                 Do::Command("settings"),
             ),
         ]
+    }
+    /// The ones chosen, in their order.
+    pub fn controls(&self) -> Vec<Control> {
+        let mut all = self.all_controls();
+        let mine = &self.store.config.center.tiles;
+        if mine.is_empty() {
+            // the stage is there for who wants it
+            all.retain(|c| c.id != "stage");
+            return all;
+        }
+        let chosen = mine.iter().filter_map(|m| {
+            let mut c = all.swap_remove(all.iter().position(|c| c.id == m.id)?);
+            c.wide = match m.size.as_str() { "s" => false, "m" => true, _ => c.wide };
+            Some(c)
+        });
+        chosen.collect()
+    }
+    /// Where they lie: column, row, and how many columns. A small one fills a hole an earlier wide one has left.
+    pub fn control_places(&self, all: &[Control]) -> Vec<(usize, usize, usize)> {
+        let k = self.across() * 2;
+        let mut taken: Vec<Vec<bool>> = vec![];
+        let place = |c: &Control| {
+            let n = 1 + c.wide as usize;
+            for y in 0.. {
+                if y == taken.len() {
+                    taken.push(vec![false; k]);
+                }
+                if let Some(x) = (0..=k - n).find(|x| !taken[y][*x..x + n].contains(&true)) {
+                    taken[y][x..x + n].fill(true);
+                    return (x, y, n);
+                }
+            }
+            (0, 0, n)
+        };
+        all.iter().map(place).collect()
+    }
+    /// The one beside, above or below.
+    fn control_next(&self, at: usize, dx: i32, dy: i32) -> usize {
+        let v = self.control_places(&self.controls());
+        let Some(&(x, y, n)) = v.get(at) else { return 0 };
+        let rows = v.iter().map(|p| p.1).max().unwrap_or(0) + 1;
+        if dy != 0 {
+            let to = (y as i32 + dy).rem_euclid(rows as i32) as usize;
+            let mid = |p: &(usize, usize, usize)| (2 * p.0 + p.2) as i32;
+            return (0..v.len()).filter(|i| v[*i].1 == to).min_by_key(|i| (mid(&v[*i]) - mid(&(x, y, n))).abs()).unwrap_or(at);
+        }
+        let mut order: Vec<usize> = (0..v.len()).collect();
+        order.sort_by_key(|i| (v[*i].1, v[*i].0));
+        let k = order.iter().position(|i| *i == at).unwrap_or(0) as i32;
+        order[(k + dx).rem_euclid(order.len() as i32) as usize]
+    }
+    /// What the other button offers on one of them, or beside them.
+    pub fn tile_menu(&self, n: Option<usize>) -> Vec<Item> {
+        let all = self.controls();
+        let mut v = vec![];
+        let mut add = |name: String, what: Do| v.push(Item { name, line: String::new(), icon: String::new(), what });
+        if let Some((n, c)) = n.and_then(|n| Some((n, all.get(n)?))) {
+            if c.wide { add("Make it an icon".into(), Do::Tile(n, "s")) } else { add("Make it wide".into(), Do::Tile(n, "m")) }
+            add("Take it away".into(), Do::Tile(n, "away"));
+        }
+        if all.iter().any(|c| c.wide) { add("All as icons".into(), Do::Tile(0, "compact")) }
+        if all.iter().any(|c| !c.wide) { add("All with words".into(), Do::Tile(0, "expanded")) }
+        for c in self.all_controls().into_iter().filter(|c| all.iter().all(|a| a.id != c.id)) {
+            add(format!("{}: {}", if c.id == "stage" { "Add" } else { "Put back" }, c.it.name), Do::Tile(usize::MAX, c.id));
+        }
+        if !self.store.config.center.tiles.is_empty() { add("As it was at first".into(), Do::Tile(0, "first")) }
+        v
+    }
+    fn tiles(&self) -> Vec<Tile> {
+        let mine = &self.store.config.center.tiles;
+        if mine.is_empty() {
+            return self.all_controls().iter().filter(|c| c.id != "stage").map(|c| Tile { id: c.id.into(), ..Default::default() }).collect();
+        }
+        // only those there are: an entry by another version has no place on the screen
+        let all = self.all_controls();
+        mine.iter().filter(|m| all.iter().any(|c| c.id == m.id)).cloned().collect()
+    }
+    fn lay_tiles(&mut self, all: Vec<Tile>) {
+        if let Ok(v) = toml::Value::try_from(all) {
+            self.set("center.tiles", v);
+        }
+        self.dirty = true;
+    }
+    fn tile_do(&mut self, n: usize, what: &'static str) {
+        let mut all = self.tiles();
+        let mut at = n.min(all.len().saturating_sub(1));
+        match what {
+            "s" | "m" => {
+                if let Some(t) = all.get_mut(n) {
+                    t.size = what.into();
+                }
+                cue(if what == "m" { Cue::On } else { Cue::Off });
+            }
+            "away" if all.len() < 2 => self.tell("The last one stays"),
+            "away" if n < all.len() => {
+                all.remove(n);
+                at = n.min(all.len() - 1);
+                cue(Cue::Paper);
+            }
+            "compact" | "expanded" => {
+                all.iter_mut().for_each(|t| t.size = if what == "compact" { "s" } else { "" }.into());
+                self.set("center.size", what.into());
+            }
+            "first" => all.clear(),
+            id => {
+                at = all.len();
+                all.push(Tile { id: id.into(), ..Default::default() });
+            }
+        }
+        self.mode = Mode::Control { at };
+        self.lay_tiles(all);
+        self.flips.push((at, Instant::now()));
+    }
+    fn tile_move(&mut self, n: usize, to: usize) {
+        let mut all = self.tiles();
+        if n < all.len() && to < all.len() {
+            let t = all.remove(n);
+            all.insert(to, t);
+            self.mode = Mode::Control { at: to };
+            self.lay_tiles(all);
+            cue(Cue::Drop);
+        }
+    }
+    /// The one in the hand: which, where the hand has it in our pixels, whether it is let go outside.
+    pub fn tile_held(&self) -> Option<(usize, (i32, i32), bool)> {
+        match &self.held {
+            Some(Held::Tile { n, grab, at, on: true, edge: false, .. }) => Some((*n, (at.0 - grab.0, at.1 - grab.1), !matches!(self.over, Some(Act::Control(_) | Act::Nothing | Act::Media(_))))),
+            _ => None,
+        }
     }
     pub fn combo(&self, id: &str) -> String {
         let k = &self.store.config.keys;
@@ -1856,7 +3629,7 @@ impl Desk {
                 },
             ));
         };
-        for (id, a) in &self.store.config.apps {
+        for (id, a) in self.store.config.apps.iter().filter(|a| a.1.on) {
             add(0, &a.name, "app".into(), &a.icon, Do::App(id.clone()));
         }
         for w in self.wins.iter().rev() {
@@ -1919,9 +3692,15 @@ impl Desk {
     // input ---------------------------------------------------------------------------------------------------------
     pub fn input(&mut self, i: In) {
         match i {
-            In::Key(c, m) => self.key(c, m),
+            In::Key(c, m) => {
+                sound::warm();
+                self.key(c, m)
+            }
             In::Paste(b) => {
-                if let Mode::Search { text, at } = &mut self.mode {
+                if let Mode::Ask { text, .. } = &mut self.mode {
+                    text.extend(String::from_utf8_lossy(&b).chars().filter(|c| !c.is_control()));
+                    self.dirty = true;
+                } else if let Mode::Search { text, at } = &mut self.mode {
                     text.extend(
                         String::from_utf8_lossy(&b)
                             .chars()
@@ -1976,6 +3755,37 @@ impl Desk {
             }
         }
         let k = &self.store.config.keys;
+        // among tiles the arrows go from one to the next, carry one, or move the lines
+        if self.tiled() && matches!(self.mode, Mode::Plain) && self.alone().is_none() {
+            let side = match code {
+                Code::Left => Some(Side::Left),
+                Code::Right => Some(Side::Right),
+                Code::Up => Some(Side::Above),
+                Code::Down => Some(Side::Below),
+                _ => None,
+            };
+            let main = keys::parse_combo("main+left", &k.main).map_or(keys::ALT, |c| c.1);
+            if let (Some(s), Some(i)) = (side.filter(|_| main != 0), self.front().filter(|i| !self.wins[*i].loose)) {
+                let id = self.wins[i].id;
+                let to = crate::tiles::next_to(&self.tile_places(), id, s);
+                if mods == main {
+                    if let Some(to) = to {
+                        cue(Cue::Tick);
+                        self.raise(to);
+                        self.dirty = true;
+                    }
+                    return;
+                } else if mods == main | keys::SHIFT && main & keys::SHIFT == 0 {
+                    if let Some(to) = to {
+                        self.carry(id, to, None);
+                    }
+                    return;
+                } else if mods == main | keys::CTRL && main & keys::CTRL == 0 {
+                    return self.nudge(id, s);
+                }
+            }
+        }
+        let k = &self.store.config.keys;
         let hit = COMMANDS.iter().find(|c| {
             k.shortcuts
                 .get(c.id)
@@ -2006,6 +3816,10 @@ impl Desk {
             Mode::Plain => {
                 let Some(i) = self.front() else { return };
                 match &mut self.wins[i].inside {
+                    Inside::Shell(t) if t.over => {
+                        let id = self.wins[i].id;
+                        return self.close(id);
+                    }
                     Inside::Shell(t) => {
                         t.key(code, mods);
                         self.written = true;
@@ -2016,6 +3830,15 @@ impl Desk {
                     Inside::Web(_) => self.web_key(i, code, mods),
                     Inside::Files(_) => self.files_key(i, code, mods),
                     Inside::App(a) => {
+                        // a soft sound for what the keys do; in a note the letters have one as well
+                        let note = self.wins[i].icon == "notes";
+                        match code {
+                            Code::Up | Code::Down | Code::Left | Code::Right | Code::PageUp | Code::PageDown | Code::Tab if !note => cue(Cue::Tick),
+                            Code::Char(_) | Code::Back if note => cue(Cue::Tick),
+                            Code::Enter => cue(Cue::Press),
+                            _ => {}
+                        }
+                        let Inside::App(a) = &mut self.wins[i].inside else { return };
                         let r = a.key(code, mods);
                         self.said(i, r);
                     }
@@ -2095,6 +3918,46 @@ impl Desk {
                     _ => Mode::Plain,
                 };
             }
+            Mode::Desk { n, at, place } => {
+                let (n, a, place) = (*n, *at, *place);
+                let mut all = self.desk_menu(n);
+                self.dirty = true;
+                self.mode = match code {
+                    Code::Enter if a < all.len() => return self.act(all.swap_remove(a).what),
+                    Code::Up | Code::Down => Mode::Desk { n, at: up_down(a, all.len()), place },
+                    _ => Mode::Plain,
+                };
+            }
+            Mode::Gallery { at } => {
+                let (a, n) = (*at, crate::widgets::KINDS.len());
+                self.dirty = true;
+                self.mode = match code {
+                    Code::Enter | Code::Char(' ') => return self.new_widget(a, None),
+                    Code::Left => Mode::Gallery { at: (a + n - 1) % n },
+                    Code::Right | Code::Tab => Mode::Gallery { at: (a + 1) % n },
+                    Code::Up | Code::Down => Mode::Gallery { at: (a + 5) % n },
+                    _ => Mode::Plain,
+                };
+            }
+            Mode::Ask { n, text } => {
+                self.dirty = true;
+                match code {
+                    Code::Esc => self.mode = Mode::Plain,
+                    Code::Enter => {
+                        let (n, t) = (*n, std::mem::take(text));
+                        self.mode = Mode::Plain;
+                        let mut all = self.store.config.widgets.all();
+                        if let Some(w) = all.get_mut(n) {
+                            w.text = t.trim().into();
+                        }
+                        self.lay(all);
+                    }
+                    Code::Back => _ = text.pop(),
+                    Code::Char('u') if mods & keys::CTRL != 0 => text.clear(),
+                    Code::Char(c) if mods & !keys::SHIFT == 0 => text.push(c),
+                    _ => {}
+                }
+            }
             Mode::Icon { n, at } => {
                 let (n, a) = (*n, *at);
                 let mut all = self.icon_menu(n);
@@ -2134,14 +3997,35 @@ impl Desk {
                     _ => self.mode = Mode::Plain,
                 }
             }
+            Mode::Tile { n, at, place } => {
+                let (n, a, place) = (*n, *at, *place);
+                let mut all = self.tile_menu(n);
+                self.dirty = true;
+                self.mode = match code {
+                    Code::Enter if a < all.len() => return self.act(all.swap_remove(a).what),
+                    Code::Up | Code::Down => Mode::Tile { n, at: up_down(a, all.len()), place },
+                    _ => Mode::Control { at: n.unwrap_or(0) },
+                };
+            }
             Mode::Control { at } => {
-                let a = *at;
-                let n = self.controls().len();
+                let a = (*at).min(self.controls().len().saturating_sub(1));
+                let hand = mods & keys::SHIFT != 0;
                 let to = match code {
-                    Code::Up => (a + n - 2) % n,
-                    Code::Down => (a + 2) % n,
-                    Code::Left => (a + n - 1) % n,
-                    Code::Right | Code::Tab => (a + 1) % n,
+                    Code::Left if hand => return self.tile_move(a, a.saturating_sub(1)),
+                    Code::Right if hand => return self.tile_move(a, a + 1),
+                    Code::Up => self.control_next(a, 0, -1),
+                    Code::Down => self.control_next(a, 0, 1),
+                    Code::Left => self.control_next(a, -1, 0),
+                    Code::Right | Code::Tab => self.control_next(a, 1, 0),
+                    Code::Char('+' | '=') => return self.tile_do(a, "m"),
+                    Code::Char('-') => return self.tile_do(a, "s"),
+                    Code::Back | Code::Delete => return self.tile_do(a, "away"),
+                    Code::Char('m') => {
+                        let r = self.hits.iter().find(|h| h.act == Act::Control(a)).map_or((0, 0, 0, 0), |h| h.r);
+                        self.mode = Mode::Tile { n: Some(a), at: 0, place: (r.0 + 8, r.1 + r.3 - 4) };
+                        self.dirty = true;
+                        return;
+                    }
                     Code::Enter | Code::Char(' ') => return self.control(a),
                     _ => {
                         self.mode = Mode::Plain;
@@ -2165,7 +4049,20 @@ impl Desk {
                         return;
                     }
                 };
-                if let Some(i) = self.front() {
+                let tile = self.front().filter(|i| self.tiled() && !self.wins[*i].loose).map(|i| self.wins[i].id);
+                if let Some(id) = tile {
+                    let s = match code {
+                        Code::Left => Side::Left,
+                        Code::Right => Side::Right,
+                        Code::Up => Side::Above,
+                        _ => Side::Below,
+                    };
+                    if mods & keys::SHIFT != 0 {
+                        self.nudge(id, s);
+                    } else if let Some(to) = crate::tiles::next_to(&self.tile_places(), id, s) {
+                        self.carry(id, to, None);
+                    }
+                } else if let Some(i) = self.front() {
                     let (x, y, w, h) = self.wins[i].place();
                     self.wins[i].before = None;
                     self.put(
@@ -2181,15 +4078,38 @@ impl Desk {
         }
     }
 
+    /// A new one of these, in line, or where it was let go.
+    fn new_widget(&mut self, k: usize, at: Option<(i64, i64)>) {
+        self.mode = Mode::Plain;
+        let mut all = self.store.config.widgets.all();
+        let (x, y) = at.unwrap_or((-1, -1));
+        let n = all.len();
+        let kind = crate::widgets::KINDS[k].0;
+        all.push(Widget { kind: kind.into(), x, y, ..Default::default() });
+        self.lay(all);
+        if let Some(r) = crate::widgets::places(self).into_iter().find(|p| p.0 == n).map(|p| p.1) {
+            if self.lively() {
+                self.sparks.push((((r.0 + r.2 / 2) * self.geo.p, (r.1 + r.3 / 2) * self.geo.p), Instant::now()));
+            }
+        } else {
+            self.tell("The line is full: take it by the hand and lay it where you like");
+        }
+        if kind == "note" || kind == "picture" {
+            self.mode = Mode::Ask { n, text: String::new() };
+        }
+    }
+
     /// A field of the control center; it stays open, so that one can go on.
     fn control(&mut self, i: usize) {
         let mut all = self.controls();
         if i < all.len() {
-            let what = all.swap_remove(i).what;
+            let what = all.swap_remove(i).it.what;
             if self.lively() {
                 self.flips.push((i, Instant::now()));
             }
-            let goes = matches!(what, Do::Command("focus" | "settings"));
+            let was = self.controls().get(i).map(|c| c.it.icon.clone());
+            cue(if was.as_deref() == Some("on") { Cue::Off } else { Cue::On });
+            let goes = matches!(what, Do::App(_) | Do::Command("focus" | "settings" | "widgets" | "hear"));
             self.act(what);
             if !goes {
                 self.mode = Mode::Control { at: i };
@@ -2236,6 +4156,14 @@ impl Desk {
         self.dirty = true;
         let typing = matches!(rows.get(r).map(|r| &r.kind), Some(Kind::Text));
         match code {
+            Code::Up | Code::Down | Code::PageUp | Code::PageDown | Code::Home | Code::End => cue(Cue::Tick),
+            Code::Tab => {
+                cue(Cue::Slide);
+                self.wins[i].since = Instant::now();
+            }
+            _ => {}
+        }
+        match code {
             Code::Up => r = (r + n - 1) % n,
             Code::Down => r = (r + 1) % n,
             Code::PageUp | Code::Home => r = 0,
@@ -2250,6 +4178,7 @@ impl Desk {
                     &mut self.store,
                     if code == Code::Left { -1 } else { 1 },
                 );
+                self.stepped(&rows[r].path);
                 self.configured();
             }
             Code::Enter => return self.press(i, r),
@@ -2276,6 +4205,14 @@ impl Desk {
         };
     }
 
+    /// A switch says whether it is on or off, everything else that it has moved.
+    fn stepped(&self, path: &str) {
+        cue(match self.store.get(path).and_then(|v| v.as_bool()) {
+            Some(true) => Cue::On,
+            Some(false) => Cue::Off,
+            None => Cue::Drop,
+        });
+    }
     /// Enter, or a click, on a row of the settings.
     fn press(&mut self, i: usize, r: usize) {
         let Inside::Settings { tab, .. } = self.wins[i].inside else {
@@ -2287,6 +4224,7 @@ impl Desk {
         match &x.kind {
             Kind::Choice(_) => {
                 settings::step(x, &mut self.store, 1);
+                self.stepped(&x.path);
                 self.configured();
             }
             Kind::Combo => catching = true,
@@ -2366,6 +4304,7 @@ impl Desk {
             let at = (p.0 - x * self.geo.p, p.1 - y * self.geo.p);
             if let Inside::Web(page) = &mut self.wins[i].inside {
                 br.mouse(page, b, at, down, self.tap.2);
+                self.dirty |= b & 64 != 0;
             }
             return;
         }
@@ -2383,6 +4322,10 @@ impl Desk {
     fn mouse(&mut self, b: u32, p: (i32, i32), down: bool) {
         self.pointer = p;
         self.hand = Instant::now();
+        sound::warm();
+        if b & 32 != 0 && self.held.is_none() {
+            self.tab_hand(p);
+        }
         if self.store.config.dock.show == "edge" {
             let (g, n) = (&self.geo, if self.near { self.dock_size() } else { 1 });
             let near = match self.store.config.dock.place.as_str() {
@@ -2494,6 +4437,15 @@ impl Desk {
                 let half = |v: i32, unit: i32| (v + v.signum() * unit / 2) / unit;
                 let (dx, dy) = (half(p.0 - from.0, g.cw), half(p.1 - from.1, g.ch));
                 let Some(i) = self.index(id) else { return };
+                if self.tiled() && !self.wins[i].loose {
+                    if right || left {
+                        self.pull(id, if right { Side::Right } else { Side::Left }, p);
+                    }
+                    if bottom {
+                        self.pull(id, Side::Below, p);
+                    }
+                    return;
+                }
                 let (x, y, mut w, mut h) = was;
                 if right {
                     w += dx;
@@ -2519,14 +4471,88 @@ impl Desk {
                 }
                 self.dirty |= far;
             }
-            Some(Held::Icon(..)) => {
-                self.dirty |= self.swell > 0.;
+            Some(Held::Icon { app, from, on, fresh, .. }) => {
+                let (app, from, fresh) = (app.clone(), *from, *fresh);
+                let far = *on || (p.0 - from.0).abs() + (p.1 - from.1).abs() > g.cw;
+                if far && !*on {
+                    cue(Cue::Lift);
+                }
+                let n = self.dock_all().iter().filter(|a| **a != app).count();
+                let to = self.dock_spot(p, n).filter(|_| far);
+                if far && fresh {
+                    self.mode = Mode::Plain;
+                }
+                self.held = Some(Held::Icon { app, from, on: far, to, fresh });
+                self.dirty |= far || self.swell > 0.;
                 self.over = act;
+            }
+            Some(Held::Widget { n, w, grab, from, on }) => {
+                let far = *on || (p.0 - from.0).abs() + (p.1 - from.1).abs() > g.cw;
+                if far && !*on {
+                    cue(Cue::Lift);
+                    self.under = None;
+                    self.mode = Mode::Plain;
+                }
+                self.held = Some(Held::Widget { n: *n, w: w.clone(), grab: *grab, from: *from, on: far });
+                self.dirty |= far;
+            }
+            Some(Held::Tile { n, from, grab, on, edge, .. }) => {
+                let (n, from, grab, edge) = (*n, *from, *grab, *edge);
+                let far = *on || (p.0 - from.0).abs() + (p.1 - from.1).abs() > g.cw;
+                if far && !*on && !edge {
+                    cue(Cue::Lift);
+                }
+                self.held = Some(Held::Tile { n, from, grab, at: (p.0 / g.p, p.1 / g.p), on: far, edge });
+                self.over = act;
+                self.dirty |= far;
+                if edge && far {
+                    let wide = self.controls().get(n).is_some_and(|c| c.wide);
+                    let by = (p.0 - from.0) / g.p;
+                    if by.abs() > 12 && (by > 0) != wide {
+                        self.tile_do(n, if by > 0 { "m" } else { "s" });
+                        self.held = Some(Held::Tile { n, from: p, grab, at: (p.0 / g.p, p.1 / g.p), on: true, edge });
+                    }
+                }
+            }
+            Some(Held::Media(what)) => self.media_to(*what, p),
+            Some(Held::Pull(id, r, x, w)) => {
+                let (id, r, x, w) = (*id, *r, *x, *w);
+                self.slide_to(id, r, x, w, p);
+            }
+            Some(Held::Leaf { .. }) => self.leaf_drag(p),
+            Some(Held::Wing { from, .. }) => {
+                let far = (p.0 - from.0).abs() + (p.1 - from.1).abs() > g.ch;
+                if let Some(Held::Wing { on, .. }) = &mut self.held {
+                    *on |= far;
+                }
+                self.dirty = true;
+            }
+            Some(Held::App(id, n)) => {
+                let (id, n) = (*id, *n);
+                self.app_drag(id, n, p, false);
             }
             None => {
                 if let (Mode::Icon { n, at }, Some(Act::Item(i))) = (&self.mode, &act) {
                     if i != at {
                         self.mode = Mode::Icon { n: *n, at: *i };
+                        self.dirty = true;
+                    }
+                }
+                if let (Mode::Desk { n, at, place }, Some(Act::Item(i))) = (&self.mode, &act) {
+                    if i != at {
+                        self.mode = Mode::Desk { n: *n, at: *i, place: *place };
+                        self.dirty = true;
+                    }
+                }
+                if let (Mode::Tile { n, at, place }, Some(Act::Item(i))) = (&self.mode, &act) {
+                    if i != at {
+                        self.mode = Mode::Tile { n: *n, at: *i, place: *place };
+                        self.dirty = true;
+                    }
+                }
+                if let (Mode::Gallery { at }, Some(Act::Kind(i))) = (&self.mode, &act) {
+                    if i != at {
+                        self.mode = Mode::Gallery { at: *i };
                         self.dirty = true;
                     }
                 }
@@ -2575,6 +4601,9 @@ impl Desk {
                 if act != self.over {
                     let names = |a: &Option<Act>| !matches!(a, None | Some(Act::Nothing | Act::Inside(_) | Act::Title(_) | Act::Edge(..)));
                     self.dirty |= names(&act) || names(&self.over);
+                    if matches!(act, Some(Act::Dock(_) | Act::Widget(_) | Act::Kind(_) | Act::Control(_) | Act::Item(_) | Act::Found(_) | Act::Close(_) | Act::Hide(_) | Act::Full(_))) {
+                        cue(Cue::Tick);
+                    }
                     (self.over, self.over_since) = (act, Instant::now());
                 }
             }
@@ -2584,6 +4613,9 @@ impl Desk {
     fn pressed(&mut self, b: u32, p: (i32, i32), act: Option<Act>) {
         let g = self.geo;
         self.held = Some(Held::Other);
+        if !matches!(act, None | Some(Act::Inside(_) | Act::Nothing | Act::Title(_) | Act::Edge(..) | Act::Close(_) | Act::Hide(_) | Act::Control(_))) {
+            cue(Cue::Press);
+        }
         if let Some(a) = act.clone().filter(|_| self.lively()) {
             self.press = Some((a, Instant::now()));
         }
@@ -2591,9 +4623,21 @@ impl Desk {
         match (&self.mode, &act) {
             (Mode::Menu { .. }, Some(Act::Item(_) | Act::Bar(_)))
             | (Mode::Search { .. }, Some(Act::Found(_) | Act::Nothing)) => {}
-            (Mode::Control { .. }, Some(Act::Control(_) | Act::Nothing)) => {}
-            (Mode::Icon { .. } | Mode::File { .. }, Some(Act::Item(_) | Act::Nothing)) => {}
-            (Mode::Menu { .. } | Mode::Search { .. } | Mode::Control { .. } | Mode::Icon { .. } | Mode::File { .. }, _) => {
+            (Mode::Control { .. }, Some(Act::Control(_) | Act::Nothing | Act::Media(_))) if b & 3 == 2 => {
+                let n = if let Some(Act::Control(n)) = act { Some(n) } else { None };
+                self.mode = Mode::Tile { n, at: 0, place: (p.0 / g.p, p.1 / g.p) };
+                self.dirty = true;
+                return;
+            }
+            (Mode::Control { .. }, Some(Act::Control(_) | Act::Nothing | Act::Media(_))) | (Mode::Tile { .. }, Some(Act::Item(_))) => {}
+            (Mode::Tile { n, .. }, Some(Act::Control(_) | Act::Nothing | Act::Media(_))) => {
+                self.mode = Mode::Control { at: n.unwrap_or(0) };
+                self.dirty = true;
+                return;
+            }
+            (Mode::Icon { .. } | Mode::File { .. } | Mode::Desk { .. }, Some(Act::Item(_) | Act::Nothing)) => {}
+            (Mode::Gallery { .. }, Some(Act::Kind(_) | Act::Nothing)) | (Mode::Ask { .. }, Some(Act::Nothing)) => {}
+            (Mode::Menu { .. } | Mode::Search { .. } | Mode::Control { .. } | Mode::Tile { .. } | Mode::Icon { .. } | Mode::File { .. } | Mode::Desk { .. } | Mode::Gallery { .. } | Mode::Ask { .. }, _) => {
                 self.mode = Mode::Plain;
                 return;
             }
@@ -2606,7 +4650,9 @@ impl Desk {
                 | Act::Edge(w, ..)
                 | Act::Tab(w, _)
                 | Act::Row(w, _)
+                | Act::Pull(w, ..)
                 | Act::Web(w, _)
+                | Act::Leaf(w, _)
                 | Act::Folder(w, _)
                 | Act::Place(w, _)
                 | Act::Crumb(w, _)
@@ -2627,6 +4673,17 @@ impl Desk {
                 if let Err(e) = f.rename() {
                     self.tell(e);
                 }
+            }
+        }
+        // on a page too, unless it is held with Shift: then the page gets it
+        if let (Some(i), Some(Act::Inside(_)), true) = (i, &act, b & 3 == 2 && b & 4 == 0) {
+            if let Inside::Web(w) = &mut self.wins[i].inside {
+                w.aim = w.link.clone();
+                if let Some(k) = &mut self.wins[i].rack {
+                    k.aim = None;
+                }
+                self.mode = Mode::File { row: true, at: 0, place: (p.0 / g.p, p.1 / g.p) };
+                return;
             }
         }
         // in a folder the other button asks what can be done, and a hand with Ctrl takes several
@@ -2657,26 +4714,74 @@ impl Desk {
         match act {
             None => {
                 if b & 3 == 2 {
-                    self.mode = Mode::Menu { open: 0, at: 0 };
+                    self.mode = Mode::Desk { n: None, at: 0, place: (p.0 / g.p, p.1 / g.p) };
                 } else if self.lively() {
                     self.sparks.push((p, Instant::now()));
                 }
             }
             Some(Act::Nothing | Act::Tray) => {}
+            Some(Act::Widget(n)) if b & 3 == 2 => self.mode = Mode::Desk { n: Some(n), at: 0, place: (p.0 / g.p, p.1 / g.p) },
             Some(Act::Widget(n)) => {
-                let all = &self.store.config.apps;
-                let id = all.iter().find(|a| a.1.command == crate::widgets::APPS[n]).map(|a| a.0.clone());
-                match id {
-                    Some(id) => self.run_app(&id),
-                    None => self.tell("Its app is not in the settings any more"),
+                // let go where it is, it opens; carried, it lies somewhere else
+                let all = self.store.config.widgets.all();
+                let r = crate::widgets::places(self).into_iter().find(|r| r.0 == n).map(|r| r.1);
+                if let (Some(w), Some(r)) = (all.get(n), r) {
+                    self.held = Some(Held::Widget { n: Some(n), w: w.clone(), grab: (p.0 / g.p - r.0, p.1 / g.p - r.1), from: p, on: false });
                 }
             }
-            Some(Act::App(_, n)) => {
+            Some(Act::Kind(n)) => {
+                let w = Widget { kind: crate::widgets::KINDS[n].0.into(), ..Default::default() };
+                let s = crate::widgets::size(self, &w);
+                self.held = Some(Held::Widget { n: None, w, grab: (s.0 / 2, s.1 / 2), from: p, on: false });
+            }
+            Some(Act::Ring(k)) => {
+                let r = if k > 0 { self.book.borrow_mut().answer(k == 1) } else { None };
+                self.quiet();
+                cue(if k == 1 { Cue::Came } else { Cue::Away });
+                if let Some(r) = r {
+                    if let Say::Tell(t) = r { self.tell(t) }
+                } else if k == 2 {
+                    self.tell("It rings again in ten minutes");
+                }
+            }
+            Some(Act::Speaker) => cue(Cue::Bell),
+            Some(Act::Pull(id, r, x, w)) => {
+                if let Some(Inside::Settings { row, .. }) = self.index(id).map(|i| &mut self.wins[i].inside) {
+                    *row = r;
+                }
+                self.held = Some(Held::Pull(id, r, x, w));
+                self.slide_to(id, r, x, w, p);
+            }
+            Some(Act::Media(what @ 4..)) => {
+                self.held = Some(Held::Media(what));
+                self.media_to(what, p);
+            }
+            Some(Act::Media(what)) => match what {
+                0 => self.media_do("previous"),
+                1 => self.media_do("toggle"),
+                2 => self.media_do("next"),
+                _ => {
+                    self.mode = Mode::Plain;
+                    let app = self.media().map_or("@music", |m| m.app);
+                    if app == "film" {
+                        let w = self.wins.iter().rev().filter_map(|w| if let Inside::App(a) = &w.inside { a.media().map(|m| (m.plays, w.id)) } else { None });
+                        if let Some((_, id)) = w.reduce(|a, b| if b.0 && !a.0 { b } else { a }) {
+                            return self.raise(id);
+                        }
+                    }
+                    self.run_command(app);
+                }
+            },
+            Some(Act::App(id, n)) => {
                 let twice = self.tap.2 == 100 + n as u32 && self.tap.0.elapsed().as_millis() < 450;
                 self.tap = (Instant::now(), p, if twice { 1 } else { 100 + n as u32 });
-                if let Some(i) = i.filter(|_| b & 3 == 0) {
+                if let Some(i) = i {
                     if let Inside::App(a) = &mut self.wins[i].inside {
-                        let r = a.click(n, (p.0 / g.p, p.1 / g.p), twice);
+                        let at = (p.0 / g.p, p.1 / g.p);
+                        if b & 3 != 2 {
+                            self.held = Some(Held::App(id, n));
+                        }
+                        let r = if b & 3 == 2 { a.other(n, at) } else { a.click(n, at, twice) };
                         self.said(i, r);
                     }
                 }
@@ -2732,6 +4837,16 @@ impl Desk {
                     if n < all.len() {
                         self.act(all.swap_remove(n).what);
                     }
+                } else if let Mode::Desk { n: which, .. } = self.mode {
+                    let mut all = self.desk_menu(which);
+                    if n < all.len() {
+                        self.act(all.swap_remove(n).what);
+                    }
+                } else if let Mode::Tile { n: which, .. } = self.mode {
+                    let mut all = self.tile_menu(which);
+                    if n < all.len() {
+                        self.act(all.swap_remove(n).what);
+                    }
                 } else if let Mode::File { row, .. } = self.mode {
                     let mut all = self.file_menu(row);
                     if n < all.len() {
@@ -2743,12 +4858,20 @@ impl Desk {
                 if let Mode::Search { text, .. } = &self.mode {
                     let mut all = self.found(&text.clone());
                     if n < all.len() {
-                        self.act(all.swap_remove(n).what);
+                        match all.swap_remove(n).what {
+                            // an app can be carried into the dock
+                            Do::App(app) => self.held = Some(Held::Icon { app, from: p, on: false, to: None, fresh: true }),
+                            what => self.act(what),
+                        }
                     }
                 }
             }
             Some(Act::Dock(n)) if b & 3 == 2 => self.mode = Mode::Icon { n, at: 0 },
-            Some(Act::Dock(n)) => self.held = Some(Held::Icon(n, Instant::now())),
+            Some(Act::Dock(n)) => {
+                if let Some(app) = self.dock_apps().get(n).cloned() {
+                    self.held = Some(Held::Icon { app, from: p, on: false, to: None, fresh: false });
+                }
+            }
             Some(Act::Folder(_, what @ 2..)) => self.set("folders.view", if what == 3 { "list" } else { "icons" }.into()),
             Some(Act::Folder(..) | Act::Place(..) | Act::Crumb(..)) => {
                 if let Some(Inside::Files(f)) = i.map(|i| &mut self.wins[i].inside) {
@@ -2767,6 +4890,12 @@ impl Desk {
                     self.wins[i].name = n;
                 }
             }
+            Some(Act::Wing(group)) => self.held = Some(Held::Wing { group, from: p, on: false }),
+            Some(Act::Leaf(_, n)) => {
+                if let Some(i) = i {
+                    self.leaf(i, n, b, p);
+                }
+            }
             Some(Act::Web(_, what)) => {
                 if let (Some(i), Some(b)) = (i, &mut self.browser) {
                     if let Inside::Web(p) = &mut self.wins[i].inside {
@@ -2781,7 +4910,13 @@ impl Desk {
                 }
             }
             Some(Act::Center) => self.mode = Mode::Control { at: 0 },
-            Some(Act::Control(n)) => self.control(n),
+            Some(Act::Control(n)) => {
+                // let go where it is, it does its work; carried, it finds another place
+                let r = self.hits.iter().find(|h| h.act == Act::Control(n)).map_or((0, 0, 0, 0), |h| h.r);
+                let at = (p.0 / g.p, p.1 / g.p);
+                let edge = !self.controls().is_empty() && at.0 >= r.0 + r.2 - 7;
+                self.held = Some(Held::Tile { n, from: p, grab: (at.0 - r.0, at.1 - r.1), at, on: false, edge });
+            }
             Some(Act::Space(n)) => {
                 self.to_space(n);
                 self.settle();
@@ -2838,6 +4973,7 @@ impl Desk {
                     let rows = settings::rows(tab, &self.store);
                     if let Some(r) = rows.get(r) {
                         settings::step(r, &mut self.store, by);
+                        self.stepped(&r.path);
                         self.configured();
                     }
                 }
@@ -2848,12 +4984,69 @@ impl Desk {
     fn released(&mut self, b: u32, p: (i32, i32)) {
         let g = self.geo;
         match self.held.take() {
+            Some(Held::App(id, n)) => self.app_drag(id, n, p, true),
+            Some(Held::Leaf { id, .. }) => {
+                if let Some(k) = self.index(id).and_then(|i| self.wins[i].rack.as_ref()) {
+                    k.save();
+                }
+                self.dirty = true;
+            }
+            Some(Held::Wing { group, on, .. }) => {
+                let Some(top) = self.waiting().into_iter().find(|w| w.0 == group).and_then(|w| w.1.last().map(|i| self.wins[*i].id)) else { return };
+                self.dirty = true;
+                if on && self.at_side(p) {
+                    return;
+                }
+                if on {
+                    // it joins what is there
+                    let to = self.wings.on[self.space.min(3)];
+                    let at = (p.0 / g.p, p.1 / g.p);
+                    let all: Vec<u64> = self.wins.iter().filter(|w| w.wing == group).map(|w| w.id).collect();
+                    for id in all {
+                        if let Some(i) = self.index(id) {
+                            self.wins[i].wing = to;
+                            self.come(id, Way::Place, (at.0 - 32, at.1 - 23, 64, 46));
+                        }
+                    }
+                    cue(Cue::Drop);
+                }
+                self.raise(top);
+                self.settle();
+            }
             Some(Held::Move { id, from, .. }) => {
                 self.slid = Instant::now();
                 self.dirty = true;
                 let far = (p.0 - from.0).abs() > g.cw * 2;
-                if self.store.config.windows.layout == "tiles" {
-                    return self.swap(id, p);
+                if far && self.staged() && self.at_side(p) && (self.here().len() > 1 || !self.waiting().is_empty()) {
+                    // off the stage, by itself
+                    cue(Cue::Hide);
+                    if let Some(i) = self.index(id) {
+                        let first = self.waiting().first().map(|w| w.0);
+                        if self.here().len() > 1 {
+                            self.wing_look(i);
+                            // its number is free again: windows never get one twice, and groups are called after windows
+                            self.ids += 1;
+                            self.wins[i].wing = self.ids;
+                            let w = self.wins.remove(i);
+                            self.wins.insert(0, w);
+                        } else if let Some(g) = first {
+                            self.enter(g);
+                        }
+                        if let Some(i) = self.index(id) {
+                            let (x, y, w, h) = self.area();
+                            let s = self.wins[i].place();
+                            self.wins[i].off = (0, 0);
+                            (self.wins[i].x, self.wins[i].y) = (x + (w - s.2).max(0) / 2, y + (h - s.3).max(0) / 2);
+                        }
+                    }
+                    return self.settle();
+                }
+                if self.tiled() && self.index(id).is_some_and(|i| !self.wins[i].loose) {
+                    if let Some((to, side, _)) = self.land(id, p).filter(|_| far) {
+                        cue(Cue::Drop);
+                        self.carry(id, to, side);
+                    }
+                    return self.settle();
                 }
                 if self.store.config.windows.snap && far {
                     let (left, right) = (p.0 < g.cw, p.0 >= (g.cols - 1) * g.cw);
@@ -2881,21 +5074,313 @@ impl Desk {
             }
             Some(Held::Shell(id)) => self.to_shell(id, b, p, false),
             Some(Held::File(id, _, true)) => self.let_fall(id, p, b & 24 != 0),
-            Some(Held::Icon(n, _)) if self.at(p) == Some(Act::Dock(n)) => self.dock_click(n),
+            Some(Held::Icon { app, on: false, fresh: true, .. }) => self.act(Do::App(app)),
+            Some(Held::Icon { app, on: false, .. }) => {
+                let n = self.dock_apps().iter().position(|a| *a == app);
+                if let Some(n) = n.filter(|n| self.at(p) == Some(Act::Dock(*n))) {
+                    self.dock_click(n);
+                }
+            }
+            Some(Held::Icon { app, to, fresh, .. }) => {
+                cue(if to.is_some() { Cue::Drop } else { Cue::Paper });
+                self.dirty = true;
+                if self.lively() && (to.is_some() || !fresh) {
+                    self.sparks.push((p, Instant::now()));
+                }
+                match to {
+                    Some(k) => {
+                        let mut all = self.dock_all();
+                        all.retain(|a| *a != app);
+                        all.insert(k.min(all.len()), app.clone());
+                        self.store.set(&format!("apps.{app}.dock"), true.into());
+                        self.set("dock.order", all.into());
+                    }
+                    None if !fresh => self.act(Do::Off(app)),
+                    None => {}
+                }
+            }
+            Some(Held::Tile { n, on: false, .. }) => self.control(n),
+            Some(Held::Tile { edge: true, .. }) => self.dirty = true,
+            Some(Held::Tile { n, .. }) => {
+                self.dirty = true;
+                match self.at(p) {
+                    Some(Act::Control(to)) => self.tile_move(n, to),
+                    Some(Act::Nothing | Act::Media(_)) => cue(Cue::Drop),
+                    _ => {
+                        if self.lively() {
+                            self.sparks.push((p, Instant::now()));
+                        }
+                        self.tile_do(n, "away");
+                    }
+                }
+            }
+            Some(Held::Widget { n: Some(n), w, on: false, .. }) => {
+                let app = crate::widgets::of(&w.kind).2;
+                if !app.is_empty() {
+                    self.run_command(app);
+                } else if w.text.is_empty() && matches!(w.kind.as_str(), "note" | "picture") {
+                    self.mode = Mode::Ask { n, text: String::new() };
+                }
+                self.dirty = true;
+            }
+            Some(Held::Widget { n: None, w, on: false, .. }) => {
+                let k = crate::widgets::KINDS.iter().position(|k| k.0 == w.kind).unwrap_or(0);
+                self.new_widget(k, None);
+            }
+            Some(Held::Widget { n, mut w, grab, .. }) => {
+                cue(Cue::Drop);
+                let s = crate::widgets::size(self, &w);
+                let at = crate::widgets::place(self, (p.0 / g.p - grab.0, p.1 / g.p - grab.1), s);
+                match n {
+                    None => {
+                        let k = crate::widgets::KINDS.iter().position(|k| k.0 == w.kind).unwrap_or(0);
+                        self.new_widget(k, Some(at));
+                    }
+                    Some(n) => {
+                        (w.x, w.y) = at;
+                        let mut all = self.store.config.widgets.all();
+                        if n < all.len() {
+                            all[n] = w;
+                        }
+                        self.lay(all);
+                    }
+                }
+            }
             _ => {}
         }
     }
 
-    /// With tiles: the window let go changes places with the one under it.
-    fn swap(&mut self, id: u64, p: (i32, i32)) {
-        let (x, y) = (p.0 / self.geo.cw, p.1 / self.geo.ch);
-        let other = self.here().into_iter().rev().find(|i| {
-            let w = &self.wins[*i];
-            w.id != id && x >= w.x && y >= w.y && x < w.x + w.w && y < w.y + w.h
+    // tiles ---------------------------------------------------------------------------------------------------------
+    pub fn tiled(&self) -> bool {
+        self.store.config.windows.layout == "tiles"
+    }
+    pub fn cell(&self) -> (i32, i32) {
+        (self.geo.cw, self.geo.ch)
+    }
+    /// From below to above: what floats lies over the tiles.
+    pub fn stack(&self) -> Vec<usize> {
+        let mut v = self.here();
+        if self.tiled() {
+            v.sort_by_key(|i| self.wins[*i].loose);
+        }
+        v
+    }
+    pub fn tree(&self) -> Option<Node> {
+        self.trees[self.space.min(3)].clone()
+    }
+    pub fn called(&self, id: u64) -> Option<(String, String)> {
+        self.index(id).map(|i| (self.wins[i].name.clone(), self.wins[i].icon.clone()))
+    }
+    /// The tile that had the keys last.
+    pub fn last_tile(&self) -> Option<u64> {
+        self.here().into_iter().rev().find(|i| !self.wins[*i].loose).map(|i| self.wins[i].id)
+    }
+    fn tile_places(&self) -> Vec<(u64, Place)> {
+        let c = &self.store.config.tiles;
+        let r = c.around(self.area());
+        match &self.trees[self.space.min(3)] {
+            None => vec![],
+            Some(Node::One(i)) => vec![(*i, c.lonely(r))],
+            Some(t) => t.places(r, c.gap as i32),
+        }
+    }
+    /// Every tile to its place, after some have come or gone.
+    fn tile(&mut self) {
+        let n = self.space.min(3);
+        let ids: Vec<u64> = self.here().into_iter().map(|i| &self.wins[i]).filter(|w| !w.loose).map(|w| w.id).collect();
+        let c = &self.store.config.tiles;
+        let new = crate::tiles::tend(self.trees[n].take(), &ids, self.once, c, c.around(self.area()), self.cell());
+        self.trees[n] = new;
+        let all = self.area();
+        for (id, r) in self.tile_places() {
+            if let Some(i) = self.index(id) {
+                // one that was made large stays so as long as it is in front
+                if self.wins[i].before.is_some() && self.front() == Some(i) {
+                    self.put(i, all);
+                    continue;
+                }
+                self.wins[i].before = None;
+                if self.wins[i].place() != r {
+                    self.put(i, r);
+                }
+            }
+        }
+    }
+    /// The next space if this one is full.
+    fn make_room(&mut self) {
+        let most = self.store.config.tiles.most.max(0) as usize;
+        let count = |d: &Desk, n: usize| d.wins.iter().filter(|w| w.space == n && !w.hidden && !w.loose).count();
+        if most > 0 && count(self, self.space) >= most {
+            if let Some(n) = (1..4).map(|k| (self.space + k) % 4).find(|n| count(self, *n) < most) {
+                self.to_space(n);
+                self.tell(format!("Space {} has room", n + 1));
+            }
+        }
+    }
+    /// Does something with the tree, and lays the windows as it says.
+    pub fn reshape(&mut self, f: impl FnOnce(&mut Node)) {
+        if let Some(t) = &mut self.trees[self.space.min(3)] {
+            f(t);
+            self.settle();
+        }
+    }
+    /// One goes to another: in its place, or beside it.
+    pub fn carry(&mut self, id: u64, to: u64, side: Option<Side>) {
+        let n = self.space.min(3);
+        match (side, self.trees[n].take()) {
+            (Some(s), Some(t)) if to != id => {
+                let mut t = t.without(id).unwrap_or(Node::One(to));
+                if to == crate::tiles::FREE {
+                    t.swap(to, id);
+                } else {
+                    t.split(to, id, s, 0.5);
+                }
+                self.trees[n] = Some(t);
+            }
+            (_, mut t) => {
+                if let Some(t) = &mut t {
+                    t.swap(id, to);
+                }
+                self.trees[n] = t;
+            }
+        }
+        self.settle();
+    }
+    /// Where something let go here would lie.
+    fn land(&self, id: u64, p: (i32, i32)) -> Option<(u64, Option<Side>, Place)> {
+        let g = &self.geo;
+        let px = |r: Place| (r.0 * g.cw, r.1 * g.ch, r.2 * g.cw, r.3 * g.ch);
+        let (to, r) = self.tile_places().into_iter().find(|(_, r)| {
+            let r = px(*r);
+            p.0 >= r.0 && p.1 >= r.1 && p.0 < r.0 + r.2 && p.1 < r.1 + r.3
+        })?;
+        let side = crate::tiles::edge_at(px(r), p).filter(|_| self.store.config.tiles.drop == "edges" && to != crate::tiles::FREE);
+        (to != id).then(|| (to, side, crate::tiles::half_of(r, side)))
+    }
+    /// The same while it is in the hand, to be shown.
+    pub fn landing(&self) -> Option<motion::R> {
+        let Some(Held::Move { id, from, .. }) = &self.held else { return None };
+        let i = self.index(*id).filter(|i| self.tiled() && !self.wins[*i].loose)?;
+        let far = (self.pointer.0 - from.0).abs() > self.geo.cw * 2 || (self.pointer.1 - from.1).abs() > self.geo.ch * 2;
+        self.land(self.wins[i].id, self.pointer).filter(|_| far).map(|l| self.px(l.2))
+    }
+    /// The line at this side of a window goes where the hand is.
+    fn pull(&mut self, id: u64, side: Side, p: (i32, i32)) {
+        let c = &self.store.config.tiles;
+        let (r, gap) = (c.around(self.area()), c.gap as i32);
+        let Some(t) = &mut self.trees[self.space.min(3)] else { return };
+        let Some(way) = t.line_at(id, side) else { return };
+        let Some((_, across, r)) = t.lines(r, gap, vec![]).into_iter().find(|l| l.0 == way) else { return };
+        let (cw, ch) = (self.geo.cw as f32, self.geo.ch as f32);
+        let part = if across { (p.0 as f32 / cw - r.0 as f32) / r.2 as f32 } else { (p.1 as f32 / ch - r.1 as f32) / r.3 as f32 };
+        t.pull(&way, part);
+        self.settle();
+    }
+    /// The nearest line goes a little that way.
+    pub fn nudge(&mut self, id: u64, side: Side) {
+        let other = match side {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+            Side::Above => Side::Below,
+            Side::Below => Side::Above,
+        };
+        let by = if matches!(side, Side::Left | Side::Above) { -0.03 } else { 0.03 };
+        self.reshape(|t| {
+            if let Some(way) = t.line_at(id, side).or(t.line_at(id, other)) {
+                t.pull_by(&way, by);
+            }
         });
-        if let (Some(a), Some(b)) = (self.index(id), other) {
-            let (pa, pb) = (self.wins[a].slot, self.wins[b].slot);
-            (self.wins[a].slot, self.wins[b].slot) = (pb, pa);
+    }
+    /// A tile begins to float, or finds a place among the others again.
+    pub fn loosen(&mut self, id: u64) {
+        let Some(i) = self.index(id).filter(|_| self.tiled()) else { return };
+        self.wins[i].loose = !self.wins[i].loose;
+        cue(Cue::Drop);
+        if self.wins[i].loose {
+            let (x, y, w, h) = self.area();
+            self.wins[i].before = None;
+            self.settle();
+            if let Some(i) = self.index(id) {
+                self.put(i, (x + w / 5, y + h / 6, w * 3 / 5, h * 2 / 3));
+            }
+        } else {
+            self.settle();
+        }
+    }
+    /// Another arrangement, for the windows that are there and those to come.
+    pub fn lay_all(&mut self, way: &str) {
+        self.set("tiles.way", way.into());
+        let n = self.space.min(3);
+        if let Some(t) = self.trees[n].take() {
+            let all: Vec<u64> = t.ids().into_iter().filter(|i| *i != crate::tiles::FREE).collect();
+            self.trees[n] = if way == "split" { Some(t) } else { Node::laid(way, &all, 0.6) };
+        }
+        self.settle();
+    }
+    pub fn keep_layout(&mut self, name: &str) {
+        let Some(t) = self.tree() else { return };
+        let t = t.write(&|i| self.called(i).map_or("free".into(), |c| c.1));
+        self.store.put("tiles.layouts", name, Some(t.into()));
+        self.tell(format!("{name} is kept, with its apps"));
+    }
+    /// The windows as they were then; what is missing is opened.
+    pub fn wear_layout(&mut self, name: &str) {
+        let Some(t) = self.store.config.tiles.layouts.get(name).cloned() else { return };
+        let mut words = vec![];
+        if Node::read(&t, &mut |w| {
+            words.push(w.to_string());
+            1
+        })
+        .is_none()
+        {
+            return self.tell("This layout cannot be read");
+        }
+        if !self.tiled() {
+            self.set("windows.layout", "tiles".into());
+        }
+        self.set("tiles.way", "split".into());
+        let keys = self.front().map(|i| self.wins[i].id);
+        let (space, most) = (self.space, self.store.config.tiles.most);
+        self.store.config.tiles.most = 0;
+        let mut used: Vec<u64> = vec![];
+        for w in &words {
+            let free = |d: &Desk, here: bool| d.wins.iter().find(|x| x.icon == *w && !used.contains(&x.id) && (x.space == space && !x.hidden) == here).map(|x| x.id);
+            let id = if w == "free" {
+                None
+            } else if let Some(id) = free(self, true) {
+                Some(id)
+            } else {
+                let app = self.store.config.apps.iter().find(|a| a.1.icon == *w).map(|a| (a.0.clone(), alone(&a.1.command)));
+                match (app, free(self, false)) {
+                    // of this there is only one, so it comes here
+                    (Some((_, true)), Some(id)) => {
+                        if let Some(i) = self.index(id) {
+                            (self.wins[i].space, self.wins[i].hidden) = (space, false);
+                        }
+                        Some(id)
+                    }
+                    (Some((app, _)), _) => {
+                        let last = self.ids;
+                        self.run_app(&app);
+                        (self.ids > last && self.index(self.ids).is_some()).then_some(self.ids)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(i) = id.and_then(|id| self.index(id)) {
+                self.wins[i].loose = false;
+            }
+            used.push(id.unwrap_or(crate::tiles::FREE));
+        }
+        self.store.config.tiles.most = most;
+        let mut ids = used.into_iter();
+        let mut tree = Node::read(&t, &mut |_| ids.next().unwrap_or(crate::tiles::FREE));
+        if self.store.config.tiles.close != "keep" {
+            tree = tree.and_then(|t| t.without(crate::tiles::FREE));
+        }
+        self.trees[space.min(3)] = tree;
+        if let Some(k) = keys {
+            self.raise(k);
         }
         self.settle();
     }
@@ -2904,12 +5389,15 @@ impl Desk {
     pub fn moving(&self) -> bool {
         let young = |t: Instant, ms: f32| motion::part(t, ms) < 1.;
         !self.comes.is_empty()
+            || self.turning.is_some()
+            || self.glides.borrow().values().any(|g| young(g.2, g.3))
             || self.scenes()
             || !self.ghosts.is_empty()
             || !self.hops.is_empty()
             || !self.sparks.is_empty()
             || !self.flips.is_empty()
             || self.press.is_some()
+            || self.dock_spots() != self.spots
             || self.slide.is_some()
             || self.lively() && self.mode.panel() != 0 && young(self.panel_since, 420.)
             || self.lively() && self.note.as_ref().is_some_and(|n| young(n.1, motion::PANEL))
@@ -2925,8 +5413,7 @@ impl Desk {
             || self.loading()
             || self.looped
             || self.looping()
-            || self.wins.iter().any(|w| matches!(&w.inside, Inside::Files(f) if f.waits()))
-            || matches!(self.held, Some(Held::Icon(..)))
+            || self.wins.iter().any(|w| matches!(&w.inside, Inside::Files(f) if f.waits()) || matches!(&w.inside, Inside::Web(p) if p.waits()))
     }
     fn loading(&self) -> bool {
         self.here().iter().any(|i| matches!(&self.wins[*i].inside, Inside::Web(p) if p.busy))
@@ -2936,7 +5423,7 @@ impl Desk {
             && self.hand.elapsed().as_secs() < 4 // after a tap no pointer goes away again
             && self.store.config.dock.grow > 0
             && self.lively()
-            && matches!(self.held, None | Some(Held::Icon(..)))
+            && matches!(self.held, None | Some(Held::Icon { on: false, .. }))
             && self.dock_seen();
         on as u8 as f32
     }
@@ -2945,10 +5432,21 @@ impl Desk {
             return;
         }
         let (g, zoom, focus) = (self.geo, self.store.config.web.zoom, self.focus);
+        let (space, sliding) = (self.space, self.slide.is_some());
+        let wing = (self.staged() && !sliding).then(|| self.wings.on[space.min(3)]);
         let Some(b) = &mut self.browser else { return };
+        let c = self.store.config.web.clone();
         for w in &mut self.wins {
+            if let Some(k) = &mut w.rack {
+                k.fit(&c);
+            }
             let (_, _, pw, ph) = crate::draw::page(w, &g, focus == Some(w.id));
+            let away = (w.hidden || w.space != space && !sliding || wing.is_some_and(|n| n != w.wing)) && focus != Some(w.id);
             if let Inside::Web(p) = &mut w.inside {
+                if away {
+                    b.doze(p);
+                    continue;
+                }
                 // a multiple of 16 as well: the browser packs its pictures in squares of that size, and they come out the same
                 let tile = crate::screen::TH * g.ch;
                 p.step = if tile % 16 == 8 { 2 * tile } else { tile };
@@ -2973,6 +5471,9 @@ impl Desk {
                 w.off = (f(w.off.0), f(w.off.1));
             }
         }
+        if self.turning.is_some() {
+            self.turn_colors();
+        }
         // only what a shell writes: the pictures stay as they are
         let still = self.geo.pixels && self.written && !self.dirty && !self.moving() && self.paper.is_some();
         self.written = false;
@@ -2989,9 +5490,11 @@ impl Desk {
         if (self.swell - to).abs() < 0.02 {
             self.swell = to;
         }
+        self.spread();
         let panel = self.mode.panel();
         if panel != self.panel {
-            let (at, dy) = (self.panel_at.take(), if matches!(self.panel, 4 | 5) { 6 } else { -6 });
+            cue(if panel != 0 { Cue::Panel } else { Cue::Away });
+            let (at, dy) = (self.panel_at.take(), if matches!(self.panel, 4..=6) { 6 } else { -6 });
             if self.panel != 0 {
                 self.fade(at, 0, dy);
             }
@@ -3000,8 +5503,9 @@ impl Desk {
         }
         self.dirty = false;
         let (paper, own) = (self.store.config.paper(), self.store.config.web.look == "own");
+        let lively = self.lively();
         if let Some(b) = &mut self.browser {
-            b.dress(web::Look { paper, pal: self.pal, own }, Self::pages(&mut self.wins));
+            b.dress(web::Look { paper, pal: self.goal.0, own, lively }, Self::pages(&mut self.wins));
         }
         self.fit_pages();
         let pushed = matches!(self.held, Some(Held::Move { .. })) && self.browser.is_some();
@@ -3011,7 +5515,9 @@ impl Desk {
             self.soft = None;
         }
         self.canvas.still = still;
+        let t = Instant::now();
         let out = crate::draw::all(self, s, self.soft.is_some());
+        crate::pace::took("picture", t);
         self.canvas.still = false;
         let here = self.here();
         if let Some(b) = &mut self.browser {
@@ -3025,6 +5531,10 @@ impl Desk {
     }
 }
 
+/// Of these programs there is never a second window.
+fn alone(command: &str) -> bool {
+    matches!(command, "@settings" | "@machine" | "@notes" | "@calendar" | "@reminders" | "@weather" | "@colors" | "@tiling" | "@music" | "@books" | "@github" | "@spotify" | "@whatsapp" | "@claude" | "@opencode" | "@store")
+}
 fn host() -> String {
     let mut b = [0u8; 128];
     unsafe { libc::gethostname(b.as_mut_ptr().cast(), 127) };

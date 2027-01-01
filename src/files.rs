@@ -118,6 +118,10 @@ fn bin() -> PathBuf {
     }
     std::env::var_os("XDG_DATA_HOME").map_or(home().join(".local/share"), PathBuf::from).join("Trash")
 }
+/// Where the desktop keeps what is its own.
+pub fn home_data() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME").map_or(home().join(".local/share"), PathBuf::from).join("paperdesk")
+}
 pub fn trash() -> PathBuf {
     if cfg!(target_os = "macos") { bin() } else { bin().join("files") }
 }
@@ -130,6 +134,7 @@ fn kind(name: &str, dir: bool, runs: bool) -> &'static str {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" => "picture",
         "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "mpg" | "mpeg" => "film",
         "mp3" | "ogg" | "flac" | "wav" | "m4a" => "music",
+        "epub" => "book",
         "md" | "txt" | "org" | "log" => "notes",
         _ if runs => "shell",
         _ => "editor",
@@ -162,6 +167,7 @@ fn places() -> Vec<Place> {
         ("Downloads", "down", h.join("Downloads")),
         ("Pictures", "picture", h.join("Pictures")),
         ("Music", "music", h.join("Music")),
+        ("Books", "book", h.join("Books")),
         ("Projects", "files", h.join("projects")),
         ("Machine", "disk", "/".into()),
     ];
@@ -183,6 +189,7 @@ pub fn sort(e: &Entry) -> &'static str {
         "web" => "Page",
         "picture" => "Picture",
         "music" => "Music",
+        "book" => "Book",
         "film" => "Film",
         "notes" => "Text",
         "shell" => "Program",

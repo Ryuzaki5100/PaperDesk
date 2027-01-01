@@ -3,7 +3,7 @@
 use crate::{canvas::WALLPAPERS, config::Store, keys::COMMANDS};
 use toml::Value;
 
-pub const TABS: [&str; 8] = ["Look", "Dock", "Bar", "Windows", "Shell", "Web", "Keys", "Files"];
+pub const TABS: [&str; 9] = ["Look", "Dock", "Bar", "Windows", "Shell", "Web", "Keys", "Files", "Sound"];
 
 pub enum Kind {
     /// one of these: what is written into the file, what is shown
@@ -74,7 +74,11 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
     let at = |k: &str| format!("{l}.{k}");
     match tab {
         0 => {
-            let all = c.colors();
+            let mut all = c.colors();
+            if !all.iter().any(|a| a.0 == c.look().color) {
+                // a whole theme: there are too many of them for a row of buttons, the window "Colors" has them all
+                all.push((c.look().color.clone(), c.color_name(&c.look().color)));
+            }
             let hues: Vec<_> = all.iter().map(|h| (h.0.as_str(), h.1.as_str())).collect();
             let mut v = vec![
                 pick(
@@ -83,7 +87,7 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
                     "keeps its own settings",
                     &[("night", "Night"), ("paper", "Paper")],
                 ),
-                pick(&at("color"), "Color", "one hue for everything", &hues),
+                pick(&at("color"), "Color", "the window Colors has many more", &hues),
             ];
             let typed = |k: &str, name: &str, line: &str| Row {
                 path: at(k),
@@ -137,6 +141,14 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
                     "what lies below shines through",
                     &[("off", "Off"), ("panels", "Bar and menus"), ("all", "Everything")],
                 ),
+                pick(
+                    &at("icons"),
+                    "Icons",
+                    "in the theme's colors, its one hue, or simple",
+                    &[("theme", "As the theme"), ("color", "Colourful"), ("lines", "Simple")],
+                ),
+                yes("windows.icons", "Icon animations", "under the hand they do something"),
+                number(&at("clear"), "See-through", "how clear the glass is, in percent", &[0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100]),
                 yes(&at("shadow"), "Shadows", "under windows"),
                 yes(&at("lines"), "Screen lines", "dark lines, as on a tube"),
             ]);
@@ -172,6 +184,7 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
             v.extend(
                 c.apps
                     .iter()
+                    .filter(|a| a.1.on)
                     .map(|(id, a)| yes(&format!("apps.{id}.dock"), &a.name, "stands in the dock")),
             );
             v
@@ -187,8 +200,8 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
             yes("bar.temperature", "Temperature", "of this machine"),
             yes("bar.load", "Load", "how busy it is"),
             yes("bar.spaces", "Spaces", "four dots, one for each"),
-            yes("widgets.show", "Widgets", "on the desktop, at the right"),
-            yes("widgets.weather", "Weather", "as a widget"),
+            pick("center.size", "Control center", "its fields: right click one for more", &[("compact", "Compact"), ("expanded", "Expanded")]),
+            yes("widgets.show", "Widgets", "on the desktop: right click there"),
             Row {
                 path: "widgets.place".into(),
                 name: "Town".into(),
@@ -196,9 +209,6 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
                 kind: Kind::Text,
             },
             pick("widgets.unit", "Degrees", "of the weather", &[("c", "Celsius"), ("f", "Fahrenheit")]),
-            yes("widgets.calendar", "Calendar", "as a widget"),
-            yes("widgets.reminders", "Reminders", "as a widget"),
-            yes("widgets.machine", "Machine", "as a widget"),
         ],
         3 => vec![
             pick(
@@ -208,11 +218,20 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
                 &[("free", "Free"), ("tiles", "Tiles")],
             ),
             pick(
+                "tiles.next",
+                "Next tile",
+                "more: the window Tiling",
+                &[("auto", "By itself"), ("right", "Right"), ("below", "Below")],
+            ),
+            pick(
                 "windows.movement",
                 "Movement",
                 "by pixels, or by letters",
                 &[("smooth", "Smooth"), ("steps", "Steps")],
             ),
+            yes("windows.stage", "Stage", "one in front, others at the side"),
+            pick("windows.stage_at", "Stage side", "where the others wait", &[("left", "Left"), ("right", "Right")]),
+            number("windows.stage_most", "Stage shows", "so many at most", &[2, 3, 4, 5, 6, 8]),
             yes("windows.snap", "Snap", "to edges, corners, the top"),
             yes("windows.zoom", "Animations", "windows, menus, dock, clicks"),
             pick(
@@ -226,6 +245,7 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
                 "New windows",
                 "where they go",
                 &[
+                    ("center", "In the middle"),
                     ("steps", "In steps"),
                     ("side", "Side by side"),
                     ("full", "Full screen"),
@@ -263,6 +283,7 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
                 "lines for each step",
                 &[1, 2, 3, 5, 8],
             ),
+            yes("shell.nvim", "Nvim's colors", "as the look, in new shells"),
             yes("shell.copy", "Copy", "as soon as text is marked"),
             Row {
                 path: "shell.program".into(),
@@ -297,6 +318,16 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
                     "of pages; photos keep theirs",
                     &[("theme", "As the look"), ("own", "Their own")],
                 ),
+                pick("web.tabs", "Tabs", "Ctrl+B changes it", &[("side", "Beside the page"), ("hover", "When the hand comes"), ("none", "Hidden")]),
+                pick("web.tabs_at", "Their side", "", &[("left", "Left"), ("right", "Right")]),
+                number("web.tabs_wide", "Their width", "", &[64, 80, 96, 112, 128, 160]),
+                yes("web.beside", "New ones next", "to the one in front, else last"),
+                yes("web.restore", "Come back", "the tabs of last time"),
+                number("web.sleep", "Sleep after", "minutes unseen, 0 is never", &[0, 5, 10, 20, 30, 60, 120]),
+                pick("web.pinned", "Closing a pin", "", &[("sleep", "Lets it sleep"), ("close", "Closes it")]),
+                pick("web.popups", "New windows", "that a page asks for", &[("tab", "In a tab"), ("here", "In its place")]),
+                yes("web.remember", "Remember pages", "to offer them as you type"),
+                yes("web.sound", "Sound", "of pages, from the next start on"),
                 yes("web.ads", "Ads", "No: pages come sooner"),
                 number("web.zoom", "Size", "of pages, in percent", &[50, 67, 80, 100, 125, 150, 200]),
                 typed("web.extensions", "Extensions", "Firefox: as ublock-origin"),
@@ -323,6 +354,13 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
             }));
             v
         }
+        8 => vec![
+            number("sound.volume", "Loudness", "of everything", &[0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100]),
+            yes("sound.cues", "Small sounds", "clicks and windows"),
+            number("sound.cue_volume", "How loud those", "beside everything else", &[5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100]),
+            yes("sound.afar", "Where I sit", "copies a page's link"),
+            Row { path: "sound.folder".into(), name: "Music".into(), line: "its folder: just type".into(), kind: Kind::Text },
+        ],
         _ => vec![
             Row {
                 path: "".into(),

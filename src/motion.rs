@@ -24,9 +24,11 @@ pub const FLIP: f32 = 170.;
 pub const PRESS: f32 = 130.;
 pub const SLIDE: f32 = 260.;
 
+/// Everything that moves is this far on already when it begins (ms): the first picture after a tap has to show something.
+const AHEAD: f32 = 22.;
 /// How far a thing is that takes so many milliseconds.
 pub fn part(begun: Instant, ms: f32) -> f32 {
-    (begun.elapsed().as_secs_f32() * 1000. / ms).min(1.)
+    ((begun.elapsed().as_secs_f32() * 1000. + AHEAD) / ms).min(1.)
 }
 /// Quick at first, then gently to its end.
 pub fn out(t: f32) -> f32 {

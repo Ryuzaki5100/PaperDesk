@@ -1,6 +1,7 @@
 //! Pictures and films in a window. Pictures are read here; films by ffmpeg, which hands over one picture after the other.
 //! There is no sound: a terminal has no way to carry it.
 
+use crate::sound::Voice;
 use crate::{
     apps::{tell, App, Reply},
     canvas::Photo,
@@ -251,6 +252,7 @@ pub struct Film {
     program: PathBuf,
     wake: Wake,
     child: Option<Child>,
+    voice: Option<Voice>,
     /// the newest picture; the one that reads puts it there, the one that draws takes it
     slot: Arc<Mutex<Option<Vec<u8>>>>,
     count: Arc<AtomicU64>,
@@ -276,7 +278,7 @@ impl Film {
             }
         });
         let mut f = Film {
-            path: p.into(), program, wake, child: None, slot: Default::default(), count: Default::default(), over: Default::default(), ended: false, from: 0., long, photo: None, opened: None, touched: Instant::now(), bar: Cell::new((0, 1)),
+            path: p.into(), program, wake, child: None, voice: None, slot: Default::default(), count: Default::default(), over: Default::default(), ended: false, from: 0., long, photo: None, opened: None, touched: Instant::now(), bar: Cell::new((0, 1)),
         };
         f.play(0.);
         f
@@ -286,7 +288,9 @@ impl Film {
     }
     fn stop(&mut self) {
         self.from = self.at();
-        self.count = Default::default();
+        // whoever still reads the one before may say that it is over: that is not meant for what comes after
+        (self.count, self.over) = Default::default();
+        self.voice = None;
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -299,7 +303,7 @@ impl Film {
         let (w, h) = SIZE;
         let fit = format!("fps={RATE},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2");
         let child = Command::new(&self.program)
-            .args(["-nostdin", "-v", "quiet", "-ss", &format!("{:.2}", self.from), "-re", "-i"])
+            .args(["-nostdin", "-v", "quiet", "-ss", &format!("{:.2}", self.from), "-i"])
             .arg(&self.path)
             .args(["-an", "-sn", "-vf", &fit, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
             .stdin(Stdio::null())
@@ -311,14 +315,46 @@ impl Film {
         };
         let Some(mut out) = child.stdout.take() else { return };
         self.child = Some(child);
+        self.voice = Voice::file(&self.path, self.from, || {});
+        let heard = self.voice.as_ref().map(|v| v.s.clone());
         let (slot, count, over, wake) = (self.slot.clone(), self.count.clone(), self.over.clone(), self.wake.clone());
         std::thread::spawn(move || {
+            // the film goes by what is heard where one sits: sound takes longer to get there than a picture, now more and
+            // now less. Where nothing is heard, or nothing more, it goes by the clock
+            let begun = Instant::now();
+            let (mut base, mut since, mut before) = (0f64, begun, 0f64);
+            let mut now = || {
+                let t = heard.as_ref().map_or(0., |s| s.at() - crate::sound::lag() as f64 / 1000.);
+                let by_clock = base + since.elapsed().as_secs_f64();
+                if t > before {
+                    before = t;
+                    (base, since) = (t, Instant::now());
+                    t
+                } else if heard.is_none() || before > 0. && since.elapsed().as_millis() > 400 || before == 0. && (begun.elapsed().as_secs() > 10 || heard.as_ref().is_some_and(|s| s.ended())) {
+                    by_clock
+                } else {
+                    by_clock.min(t.max(0.) + 0.06)
+                }
+            };
+            let mut n = 0u64;
             loop {
                 let mut b = vec![0; (w * h * 3) as usize];
                 if out.read_exact(&mut b).is_err() {
                     break;
                 }
+                let mine = n as f64 / RATE as f64;
+                n += 1;
+                loop {
+                    let wait = mine - now();
+                    if wait <= 0.004 || Arc::strong_count(&count) == 1 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs_f64(wait.min(0.05)));
+                }
                 count.fetch_add(1, SeqCst);
+                if now() - mine > 0.12 && n % 12 != 0 {
+                    continue; // too late to be seen: the next one
+                }
                 // one that nobody has fetched yet is passed over
                 let waits = slot.lock().is_ok_and(|mut s| s.replace(b).is_some());
                 if !waits {
@@ -368,12 +404,28 @@ impl App for Film {
     fn plays(&self) -> bool {
         self.child.is_some() && !self.over.load(SeqCst)
     }
+    fn media(&self) -> Option<crate::desk::Media> {
+        let title = self.path.file_stem()?.to_string_lossy().to_string();
+        let long = self.long.lock().ok().and_then(|l| *l).unwrap_or(0.);
+        Some(crate::desk::Media { title, by: "Film".into(), plays: self.plays(), at: self.at(), long, cover: None, app: "film" })
+    }
+    fn steer(&mut self, what: &str, to: f64) {
+        match what {
+            "toggle" => self.pause(),
+            "play" if !self.plays() => self.pause(),
+            "pause" if self.plays() => self.pause(),
+            "next" => self.skip(10.),
+            "previous" => self.skip(-10.),
+            "seek" => self.play(to),
+            _ => {}
+        }
+    }
     fn tick(&mut self) -> bool {
         let new = self.slot.lock().ok().and_then(|mut s| s.take());
         let any = new.is_some();
         if let Some(rgb) = new {
             self.opened.get_or_insert_with(Instant::now);
-            self.photo = Some(Photo { w: SIZE.0, h: SIZE.1, rgb: Arc::new(rgb), ..Default::default() });
+            self.photo = Some(Photo { w: SIZE.0, h: SIZE.1, rgb: Arc::new(rgb), quick: true, ..Default::default() });
         }
         let over = self.over.load(SeqCst);
         any || over != std::mem::replace(&mut self.ended, over)
@@ -496,5 +548,29 @@ mod tests {
             std::fs::remove_file(dir.join(format!("{n}.png"))).unwrap();
         }
         std::fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn a_stopped_film_goes_on_where_it_was() {
+        let Some(with) = player() else { return };
+        let at = std::env::temp_dir().join(format!("paperdesk-film-{}.mp4", std::process::id()));
+        let made = Command::new(&with).args(["-nostdin", "-v", "quiet", "-f", "lavfi", "-i", "testsrc=duration=20:size=160x90:rate=24", "-pix_fmt", "yuv420p", "-y"]).arg(&at).status();
+        if !made.is_ok_and(|s| s.success()) {
+            return;
+        }
+        let mut f = Film::new(&at, with, Arc::new(|| {}));
+        let wait = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+        for _ in 0..60 {
+            wait(50);
+            if f.at() > 0.5 {
+                break;
+            }
+        }
+        f.pause();
+        let was = f.at();
+        wait(400);
+        assert!(was > 0.5 && !f.plays() && (f.at() - was).abs() < 0.01);
+        f.pause();
+        assert!(f.plays() && f.at() >= was, "{} after {was}", f.at());
+        let _ = std::fs::remove_file(at);
     }
 }

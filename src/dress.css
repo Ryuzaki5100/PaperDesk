@@ -1,0 +1,10 @@
+/* What every website gets that is a program on the desktop: our letter, our colours, square edges, and calm: a page
+   that fades and glides in sixty steps costs the line sixty pictures. What one site needs beside it lies in its own file. */
+@font-face { font-family: PaperDesk; src: url(data:font/ttf;base64,FONT); }
+:root { --desk-ground: GROUND; --desk-lift: LIFT; --desk-deep: DEEP; --desk-line: QUIET; --desk-text: TEXT; --desk-top: TOP; --desk-sel: SEL; accent-color: TEXT; scrollbar-color: QUIET GROUND; scrollbar-width: thin; scroll-behavior: auto !important; }
+*, *::before, *::after { font-family: PaperDesk, "Apple Color Emoji", "Noto Color Emoji", "Noto Sans", sans-serif !important; font-weight: 400 !important; letter-spacing: 0 !important; border-radius: 0 !important; box-shadow: none !important; text-shadow: none !important; backdrop-filter: none !important; -webkit-font-smoothing: none;
+  transition-duration: .09s !important; transition-delay: 0s !important; transition-timing-function: steps(3) !important; animation-timing-function: steps(6) !important; }
+::selection { background: TEXT; color: GROUND; }
+:focus-visible { outline: 2px solid TEXT !important; outline-offset: -2px; }
+[contenteditable=true], input, textarea { caret-color: TOP !important; }
+[role=button]:active, button:active { transform: translateY(2px); }

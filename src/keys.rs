@@ -47,7 +47,7 @@ pub struct Command {
 const fn c(id: &'static str, name: &'static str, keys: &'static str) -> Command {
     Command { id, name, keys }
 }
-pub const COMMANDS: [Command; 33] = [
+pub const COMMANDS: [Command; 43] = [
     c("search", "Search", "ctrl+space"),
     c("menu", "Open the menu", "f10"),
     c("dock", "Go to the dock", "main+o"),
@@ -62,6 +62,13 @@ pub const COMMANDS: [Command; 33] = [
     c("left", "Left half", "main+shift+left"),
     c("right", "Right half", "main+shift+right"),
     c("tiles", "Tiles on or off", "main+x"),
+    c("stage", "Stage on or off", "main+shift+z"),
+    c("tiling", "How tiles behave", "main+shift+x"),
+    c("below", "New shell below", "main+shift+enter"),
+    c("beside", "New shell beside", ""),
+    c("turn", "Turn a split", ""),
+    c("even", "All tiles alike", ""),
+    c("float", "Float above the tiles", "main+shift+g"),
     c("larger", "Larger text", "main+="),
     c("smaller", "Smaller text", "main+-"),
     c("plain", "Text as it was", "main+0"),
@@ -75,6 +82,9 @@ pub const COMMANDS: [Command; 33] = [
     c("send3", "Send to space 3", "main+shift+3"),
     c("send4", "Send to space 4", "main+shift+4"),
     c("control", "Control center", "main+i"),
+    c("hear", "Hear the sound where I sit", ""),
+    c("widgets", "Add a widget", "main+e"),
+    c("play", "Play or pause music", "main+p"),
     c("settings", "Settings", "main+,"),
     c("keys", "All keys", "main+k"),
     c("look", "Night or paper", "main+y"),

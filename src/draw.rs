@@ -4,7 +4,7 @@
 //! From the back to the front; whatever is drawn also says what a click there does (`hits`).
 
 use crate::{
-    canvas::{film, icon, lens, picture, tones, wallpaper, wide, Canvas, Icon, Photo},
+    canvas::{film, icon, lens, picture, tones, wallpaper, wide, Canvas, Icon, Photo, PHOTO},
     desk::{small, Act, Desk, Do, Hit, Inside, Mode, Win},
     motion::{self, both, melt, out, over, part, photo, seen, shape, sheet, whole, Come, From, Go, Sheet, Way, R},
     screen::{Cursor, Geo, Screen},
@@ -25,9 +25,15 @@ pub struct Pen<'a> {
     caps: bool,
     /// 0 none, 1 what floats, 2 shells too
     glass: u8,
+    /// what is laid now is to be sharp at once
+    quick: bool,
+    /// what lies below the window that is drawn, out of focus
+    under: Option<(R, Vec<Rgb>)>,
     /// the screen before a panel came, while it comes
     before: Option<(Canvas, Buffer)>,
     pub d: &'a Desk,
+    /// for the icons; none: they are simple ones
+    paints: Option<crate::icons::Paints>,
 }
 
 /// The first character inside a window.
@@ -52,7 +58,7 @@ pub fn fits(t: &crate::shell::Shell, g: &Geo, (cols, rows): (i32, i32)) -> (i32,
     (((cols * g.cw - g.p) / w).max(2), ((rows * g.ch - g.p) / h).max(1))
 }
 /// A shell whose letters we draw; its place is in the terminal's characters.
-fn letters(p: &mut Pen, t: &crate::shell::Shell, (x, y, w, h): R, front: bool) {
+fn letters(p: &mut Pen, t: &crate::shell::Shell, (x, y, w, h): R, front: bool, glass: bool) {
     let g = p.g;
     let up = |v: i32| (v + g.p - 1).div_euclid(g.p);
     let (x0, y0) = (up(x * g.cw), up(y * g.ch));
@@ -64,6 +70,20 @@ fn letters(p: &mut Pen, t: &crate::shell::Shell, (x, y, w, h): R, front: bool) {
     let k = t.draw(&mut buf, 0, 0, t.cols, t.rows, &p.d.colors).filter(|_| front);
     let (size, cell) = ((r.2 * g.p, r.3 * g.p), crate::letters::cell((g.cw, g.ch), t.size));
     let photo = t.sheet.borrow_mut().draw(buf, cell, size, p.d.colors.bg, k);
+    if glass {
+        // the shell's own ground is left out, so that what lies below is seen
+        let bg = p.d.colors.bg;
+        let mut v = photo.rgb.to_vec();
+        if let Some((u, soft)) = &p.under {
+            for (i, c) in v.chunks_exact_mut(3).enumerate().filter(|c| *c.1 == bg) {
+                let (x, y) = (i as i32 % photo.w * size.0 / photo.w.max(1) / g.p, i as i32 / photo.w * size.1 / photo.h.max(1) / g.p);
+                if let Some(b) = soft.get(((y + r.1 - u.1) * u.2 + x + r.0 - u.0) as usize) {
+                    c.copy_from_slice(&coated(*b, p.d.pal[TERM as usize], p.paper, p.d.store.config.look().clear));
+                }
+            }
+        }
+        return p.c.photo(r, &Photo { rgb: std::sync::Arc::new(v), ..photo }, size);
+    }
     p.c.photo(r, &photo, size);
 }
 
@@ -72,14 +92,24 @@ pub fn across(w: i32) -> i32 {
     (w / 74).max(1)
 }
 /// Where a web page lies in its window, in our pixels.
-pub fn page(w: &Win, g: &Geo, alone: bool) -> R {
+pub fn pane(w: &Win, g: &Geo, alone: bool) -> R {
+    // a program has no address
+    let tools = if matches!(&w.inside, Inside::Web(p) if p.app) { 0 } else { TOOLS };
     if alone {
         let (cw, ch) = (g.cols * g.cw / g.p, g.rows * g.ch / g.p);
-        return (0, TOOLS, cw, ch - TOOLS);
+        return (0, tools, cw, ch - tools);
     }
     let (x, y) = ((w.x * g.cw + w.off.0).div_euclid(g.p), (w.y * g.ch + w.off.1).div_euclid(g.p));
     let (ww, h, bar) = (w.w * g.cw / g.p, w.h * g.ch / g.p, 2 * g.ch / g.p);
-    (x + 1, y + bar + TOOLS, ww - 2, h - bar - TOOLS - 5)
+    (x + 1, y + bar + tools, ww - 2, h - bar - tools - 5)
+}
+/// The same, where the tabs beside it have taken their part.
+pub fn page(w: &Win, g: &Geo, alone: bool) -> R {
+    let (x, y, pw, h) = pane(w, g, alone);
+    match &w.rack {
+        Some(k) if k.side > 0 && pw - k.side >= 140 => (if k.right { x } else { x + k.side }, y, pw - k.side, h),
+        _ => (x, y, pw, h),
+    }
 }
 pub const TOOLS: i32 = 18;
 
@@ -101,6 +131,23 @@ impl Pen<'_> {
     pub fn ink(&self) -> u8 {
         if self.paper { TOP } else { TEXT }
     }
+    // the same for the tabs of a web window
+    pub fn touch_leaf(&mut self, r: R, id: u64, n: usize) {
+        self.hit(r, Act::Leaf(id, n));
+    }
+    pub fn leaf(&self, id: u64, n: usize) -> bool {
+        self.at(&Act::Leaf(id, n))
+    }
+    pub fn leaf_push(&self, id: u64, n: usize) -> f32 {
+        self.pressed(&Act::Leaf(id, n))
+    }
+    pub fn held_leaf(&self, id: u64, n: usize) -> bool {
+        self.d.leafs(id, n)
+    }
+    /// Nothing is to be seen there any more, no photo either.
+    pub fn bare(&mut self, r: R) {
+        self.clear(r);
+    }
     pub fn touch(&mut self, r: R, id: u64, n: usize) {
         self.hit(r, Act::App(id, n));
     }
@@ -117,6 +164,10 @@ impl Pen<'_> {
     pub fn plays(&self, id: u64) -> Option<i32> {
         self.d.plays(id)
     }
+    /// How far a click on this is past, 1 right after it.
+    pub fn push(&self, id: u64, n: usize) -> f32 {
+        self.pressed(&Act::App(id, n))
+    }
     /// A few pixels fly off.
     pub fn burst(&mut self, x: i32, y: i32, t: f32) {
         if t <= 0. || t >= 1. || self.c.plain() {
@@ -128,6 +179,14 @@ impl Pen<'_> {
             let n = if t < 0.55 { 2 } else { 1 };
             self.c.rect(px as i32, py as i32, n, n, if i % 3 == 0 { TEXT } else { TOP });
         }
+    }
+    /// A picture in full colour, of which only `clip` is seen.
+    pub fn photo_in(&mut self, r: R, clip: R, f: &crate::canvas::Photo, show: (i32, i32)) {
+        self.c.photo_in(r, clip, f, show);
+    }
+    /// Where something lies that can be clicked, if it was drawn.
+    pub fn place_of(&self, id: u64, n: usize) -> Option<R> {
+        self.hits.iter().find(|h| h.act == Act::App(id, n)).map(|h| h.r)
     }
     pub fn hit(&mut self, r: R, act: Act) {
         self.hits.push(Hit { r, act });
@@ -204,7 +263,44 @@ impl Pen<'_> {
             self.round,
         );
     }
+    /// Where something is that has another place now and glides there: `of` says what it is.
+    pub fn glide(&self, of: impl std::hash::Hash, to: f32, ms: f32) -> f32 {
+        use std::hash::{DefaultHasher, Hasher};
+        let mut h = DefaultHasher::new();
+        of.hash(&mut h);
+        let mut all = self.d.glides.borrow_mut();
+        if all.len() > 400 {
+            all.retain(|_, g| part(g.2, g.3) < 1.);
+        }
+        if !self.d.lively() || self.c.plain() {
+            return to;
+        }
+        let old = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(9)).unwrap_or(self.d.begun);
+        let g = all.entry(h.finish()).or_insert((to, to, old, ms));
+        let now = g.0 + (g.1 - g.0) * out(part(g.2, g.3));
+        if g.1 != to {
+            *g = (now, to, std::time::Instant::now(), ms);
+            return now;
+        }
+        now
+    }
+    /// How far it is since this became something else, 0 to 1.
+    pub fn news(&self, of: impl std::hash::Hash, what: &str, ms: f32) -> f32 {
+        // a few letters are told apart well enough by this
+        let n = what.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) % 1_000_003;
+        self.glide((&of, "news"), n as f32, ms);
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        (&of, "news").hash(&mut h);
+        self.d.glides.borrow().get(&h.finish()).map_or(1., |g| part(g.2, g.3))
+    }
+    /// The field under what is chosen in a list: it glides from one to the next. To be drawn before the rows are.
+    pub fn slab(&mut self, of: impl std::hash::Hash, (x, y, w, h): R, fill: u8, edge: u8) {
+        let to = self.glide(of, y as f32, 120.).round() as i32;
+        self.c.field(x, to, w, h, fill, edge, self.round);
+    }
     fn chosen(&mut self, (x, y, w, h): R) {
+        let y = self.glide((self.d.panel_since, x, w), y as f32, 90.).round() as i32;
         self.c.field(x, y, w, h, SEL, SEL, self.round);
     }
     pub fn at(&self, a: &Act) -> bool {
@@ -218,7 +314,8 @@ impl Pen<'_> {
     fn lay(&mut self, r: R, v: &[Rgb]) {
         self.clear(r);
         let w = whole(r, &self.g, &self.c);
-        self.c.photo(w, &photo(v, w.2, w.3), (w.2 * self.g.p, w.3 * self.g.p));
+        let quick = self.quick;
+        self.c.photo(w, &Photo { quick, ..photo(v, w.2, w.3) }, (w.2 * self.g.p, w.3 * self.g.p));
     }
     fn seen(&self, r: R) -> Vec<Rgb> {
         seen(&self.c, &self.buf, &self.d.pal, &self.g, r)
@@ -231,7 +328,9 @@ impl Pen<'_> {
         let w = whole(r, &self.g, &self.c);
         let clear = self.seen(w);
         let mut soft = clear.clone();
-        motion::blur(&mut soft, w.2, w.3, 4);
+        let clearer = self.d.store.config.look().clear;
+        motion::blur(&mut soft, w.2, w.3, if clearer > 75 { 3 } else { 4 });
+        let coat = thick(clearer, coat);
         let pal = &self.d.pal;
         let (base, light) = (pal[base as usize], if self.paper { [255; 3] } else { pal[TOP as usize] });
         let v: Vec<Rgb> = (0..w.2 * w.3)
@@ -281,7 +380,9 @@ impl Pen<'_> {
                 }
             }
         }
+        self.quick = true;
         self.lay(r, &v);
+        self.quick = false;
     }
     /// What was drawn since `before`, in `r`, comes from (dx, dy) away and out of nothing.
     fn arrive(&mut self, r: R, before: &(Canvas, Buffer), t: f32, (dx, dy): (i32, i32)) {
@@ -301,7 +402,60 @@ impl Pen<'_> {
                 melt(old[i], new[(y * w.2 + x) as usize], t)
             })
             .collect();
+        self.quick = true;
         self.lay(r, &v);
+        self.quick = false;
+    }
+    /// An icon, `k` times as large as it is.
+    pub fn icon(&mut self, x: i32, y: i32, name: &str, step: Option<i32>, k: i32) {
+        match self.fine(name, step) {
+            Some(a) => self.c.art(x, y, &a, k, self.g.p),
+            None => self.c.icon(x, y, &film(name, step), k, self.paper),
+        }
+    }
+    /// An icon of any size.
+    pub fn icon_of(&mut self, x: i32, y: i32, size: i32, name: &str) {
+        if let Some(a) = self.fine(name, None) {
+            self.press_in(x as f32, y as f32, size as f32 / (crate::icons::N / 2) as f32, &a);
+        }
+    }
+    /// The same, in the middle of its film.
+    pub fn icon_film(&mut self, x: i32, y: i32, size: i32, name: &str, step: Option<i32>) {
+        match self.fine(name, step) {
+            Some(a) => self.press_in(x as f32, y as f32, size as f32 / (crate::icons::N / 2) as f32, &a),
+            None => self.c.icon(x, y, &film(name, step), 1, self.paper),
+        }
+    }
+    fn fine(&self, name: &str, step: Option<i32>) -> Option<std::rc::Rc<crate::icons::Art>> {
+        crate::icons::get(name, step, self.paints.as_ref()?)
+    }
+    /// The same of any size, between our pixels: every point is the mean of four.
+    fn press_in(&mut self, x: f32, y: f32, k: f32, g: &crate::icons::Art) {
+        let (gp, n) = (self.g.p, crate::icons::N);
+        let side = (n / 2) as f32 * k;
+        let r = (x.floor() as i32, y.floor() as i32, side.ceil() as i32 + 1, side.ceil() as i32 + 1);
+        let w = whole(r, &self.g, &self.c);
+        if self.c.still || w.2 <= 0 || w.3 <= 0 {
+            return;
+        }
+        let below = self.seen(w);
+        let (pw, ph) = (w.2 * gp, w.3 * gp);
+        let mut v: Vec<Rgb> = Vec::with_capacity((pw * ph) as usize);
+        for j in 0..ph {
+            for i in 0..pw {
+                let under = below[(j / gp * w.2 + i / gp) as usize];
+                let mut sum = [0u32; 3];
+                for (a, b) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+                    let a = ((w.0 as f32 + (i as f32 + a) / gp as f32 - x) / k * 2.).floor() as i32;
+                    let b = ((w.1 as f32 + (j as f32 + b) / gp as f32 - y) / k * 2.).floor() as i32;
+                    let c = if a >= 0 && b >= 0 && a < n && b < n { g.v[(b * n + a) as usize].unwrap_or(under) } else { under };
+                    (0..3).for_each(|q| sum[q] += c[q] as u32);
+                }
+                v.push(sum.map(|s| (s / 4) as u8));
+            }
+        }
+        self.clear(r);
+        self.c.photo(w, &Photo { w: pw, h: ph, ..photo(&v, pw, ph) }, (pw, ph));
     }
     /// An icon of any size, at a place between our pixels: as fine as the terminal draws.
     fn stamp(&mut self, x: f32, y: f32, k: f32, g: &Icon) {
@@ -352,9 +506,17 @@ fn alone(d: &Desk, i: usize, front: bool) -> (Sheet, R, Vec<Hit>) {
     let r = frame_of(w, &g);
     (sheet(&p.c, &p.buf, &d.pal, &g, r), r, p.hits)
 }
+/// How thick the coat on the glass is, if `coat` is right for the middle of the slider.
+fn thick(clear: i64, coat: f32) -> f32 {
+    let k = clear.clamp(0, 100) as f32 / 50. - 1.;
+    if k > 0. { coat * (1. - 0.88 * k) } else { coat - (0.97 - coat) * k }
+}
 fn pen(c: Canvas, d: &Desk, glass: u8) -> Pen<'_> {
     let (g, look) = (d.geo, d.store.config.look());
+    let today = crate::days::now().0;
+    let paints = (look.icons != "lines" && !c.plain()).then(|| crate::icons::Paints::new(&d.pal, &d.colors, look.icons == "color", (crate::days::civil(today).2, crate::days::weekday(today))));
     Pen {
+        paints,
         c,
         buf: Buffer::empty(Rect::new(0, 0, g.cols as u16, g.rows as u16)),
         hits: vec![],
@@ -363,6 +525,8 @@ fn pen(c: Canvas, d: &Desk, glass: u8) -> Pen<'_> {
         round: look.corners == "round",
         caps: look.letters == "capitals",
         glass,
+        quick: false,
+        under: None,
         before: None,
         d,
     }
@@ -432,7 +596,7 @@ pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
     let mut c = std::mem::take(&mut d.canvas);
     let glass = if g.pixels { match look.glass.as_str() { "off" => 0, "all" => 2, _ => 1 } } else { 0 };
     // the widgets are drawn once, and again when they move or something on them is new
-    let live = c.plain() || d.lively() && part(d.widgets_since, 900.) < 1. || matches!(d.over, Some(Act::Widget(_)));
+    let live = c.plain() || d.lively() && part(d.widgets_since, 900.) < 1. || matches!(d.over, Some(Act::Widget(_) | Act::Media(0..=2)));
     if !live && d.under.is_none() {
         let mut p = pen(d.paper.as_ref().unwrap().twin(), d, glass);
         p.c.still = false;
@@ -449,8 +613,16 @@ pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
         None if alone.is_none() => crate::widgets::all(&mut p),
         _ => {}
     }
-    let here = d.here();
+    if alone.is_none() {
+        if let Some((_, w, at)) = d.lifted() {
+            lifted(&mut p, w, at);
+        }
+    }
+    let here = d.stack();
     let front = d.front();
+    if alone.is_none() && d.staged() {
+        crate::wings::draw(&mut p, false);
+    }
     let mut cursor = None;
     if let Some(i) = alone {
         cursor = focus(&mut p, &d.wins[i]);
@@ -464,7 +636,17 @@ pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
                     come(&mut p, i, Some(i) == front, k);
                     cursor = None;
                 }
-                None => cursor = window(&mut p, &d.wins[i], Some(i) == front), // only the one in front has one, and it comes last
+                None => cursor = window(&mut p, &d.wins[i], Some(i) == front).or(cursor), // only the one in front has one
+            }
+        }
+        if d.staged() {
+            crate::wings::draw(&mut p, true);
+        }
+        if let Some(r) = d.landing() {
+            p.clear(r);
+            p.c.shade(r.0 + 2, r.1 + 2, r.2 - 4, r.3 - 4, SEL, 0.3);
+            for i in 0..2 {
+                p.c.frame(r.0 + i, r.1 + i, r.2 - 2 * i, r.3 - 2 * i, TOP);
             }
         }
         for k in &d.ghosts {
@@ -510,6 +692,17 @@ pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
     let (r, from) = match &d.mode {
         Mode::Menu { open, at } => (Some(menu(&mut p, *open, *at)), (0, -8)),
         Mode::Control { at } => (Some(control(&mut p, *at)), (16, -4)),
+        Mode::Tile { n, at, place } => {
+            let under = control(&mut p, n.unwrap_or(usize::MAX));
+            let rows = d.tile_menu(*n);
+            let (w, h) = rows_size(&p, &rows);
+            let (x, y) = (place.0.min(p.c.w - w - 2).max(0), place.1.min(p.c.h - h - 3).max(2 * g.ch / g.p));
+            let r = if p.c.plain() { (x / 4 * 4, y / 8 * 8, w, h) } else { (x, y, w, h) };
+            menu_rows(&mut p, r, &rows, *at);
+            // both are one thing for whatever fades
+            let (a, b) = (under.0.min(r.0), under.1.min(r.1));
+            (Some((a, b, (under.0 + under.2).max(r.0 + r.2) - a, (under.1 + under.3).max(r.1 + r.3) - b)), (16, -4))
+        }
         Mode::Search { text, at } => (Some(search(&mut p, text, *at)), (0, -12)),
         Mode::Icon { n, at } => (icon_menu(&mut p, *n, *at), (0, 8)),
         Mode::File { row, at, place } => {
@@ -520,28 +713,36 @@ pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
             menu_rows(&mut p, r, &rows, *at);
             (Some(r), (0, -6))
         }
+        Mode::Desk { n, at, place } => {
+            let rows = d.desk_menu(*n);
+            let (w, h) = rows_size(&p, &rows);
+            let (x, y) = (place.0.min(p.c.w - w - 2).max(0), place.1.min(p.c.h - h - 3).max(2 * g.ch / g.p));
+            let r = if p.c.plain() { (x / 4 * 4, y / 8 * 8, w, h) } else { (x, y, w, h) };
+            menu_rows(&mut p, r, &rows, *at);
+            (Some(r), (0, -6))
+        }
+        Mode::Gallery { at } => (Some(gallery(&mut p, *at)), (0, 14)),
+        Mode::Ask { n, text } => (Some(question(&mut p, *n, text)), (0, -12)),
         _ => (None, (0, 0)),
     };
     if let (Some(r), Some(b)) = (r, p.before.take()) {
         p.arrive(r, &b, coming, from);
     }
     let panel = r;
+    let mut rung = None;
+    if let Some((t, since)) = &d.ring {
+        rung = Some(ringing(&mut p, t, *since));
+    }
     let mut noted = None;
     if let Some((t, since)) = &d.note {
         let t: String = t.chars().take(((p.c.w - 24) / 6) as usize).collect();
-        // a reminder comes with its bell
-        let bell = d.ring.filter(|_| !p.c.plain());
-        let (w, h) = if bell.is_some() { (wide(&t) + 60, 42) } else { (wide(&t) + 16, 17) };
+        let (w, h) = (wide(&t) + 16, 17);
         let y = 2 * g.ch / g.p + 6;
         let r = (p.c.w - w - 8, y, w, h);
         let come = part(*since, motion::PANEL);
         let before = (lively && come < 1.).then(|| (p.c.twin(), p.buf.clone()));
         p.float(r);
-        if let Some(since) = bell {
-            let n = lively.then(|| (since.elapsed().as_millis() / 90) as i32);
-            p.c.icon(r.0 + 8, y + 5, &film("reminders", n), 1, paper);
-        }
-        p.c.text(r.0 + if bell.is_some() { 50 } else { 8 }, y + (h - 7) / 2, &t, TOP);
+        p.c.text(r.0 + 8, y + (h - 7) / 2, &t, TOP);
         if let Some(b) = before {
             p.arrive(r, &b, come, (18, 0));
         }
@@ -552,9 +753,9 @@ pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
         let (x, y) = (d.pointer.0 as f32 / g.p as f32, d.pointer.1 as f32 / g.p as f32);
         let t = d.begun.elapsed().as_secs_f32();
         if p.c.plain() {
-            p.c.text(x as i32 + 8, y as i32, name, TOP);
+            p.c.text(x as i32 + 8, y as i32, &name, TOP);
         } else {
-            p.stamp(x - 12. + (t * 9.).sin() * 2., y - 8. + (t * 7.).cos() * 1.5, 0.85, &icon(name));
+            p.stamp(x - if d.taken().is_some() { 20. } else { 12. } + (t * 9.).sin() * 2., y - if d.taken().is_some() { 20. } else { 8. } + (t * 7.).cos() * 1.5, if d.taken().is_some() { 1.1 } else { 0.85 }, &icon(&name));
             if n > 1 {
                 let (t, x, y) = (n.to_string(), x as i32 + 12, y as i32 - 10);
                 let w = wide(&t) + 8;
@@ -597,10 +798,13 @@ pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
     d.hits = hits;
     d.panel_at = panel;
     d.note_at = noted;
+    d.ring_at = rung;
     for (w, off) in offs {
         d.wins[w].off = off;
     }
+    let t = std::time::Instant::now();
     let out = s.frame(&c, buf, &d.pal, look.lines, soft, cursor);
+    crate::pace::took("picture: pack", t);
     d.canvas = c;
     out
 }
@@ -622,7 +826,7 @@ fn focus(p: &mut Pen, w: &Win) -> Option<Cursor> {
     p.hit(r, Act::Inside(w.id));
     match &w.inside {
         Inside::Shell(t) if sized(t, &p.g) => {
-            letters(p, t, (0, 0, p.g.cols, p.g.rows), true);
+            letters(p, t, (0, 0, p.g.cols, p.g.rows), true, false);
             return None;
         }
         Inside::Shell(t) => return t.draw(&mut p.buf, 0, 0, p.g.cols, p.g.rows, &p.d.colors),
@@ -646,123 +850,394 @@ fn focus(p: &mut Pen, w: &Win) -> Option<Cursor> {
     None
 }
 
+/// A widget in the hand: a little above everything, with a deeper shadow.
+fn lifted(p: &mut Pen, w: &crate::config::Widget, (x, y): (i32, i32)) {
+    let (ww, h) = crate::widgets::size(p.d, w);
+    if !p.c.plain() {
+        p.c.shade(x + 5, y + 7, ww, h, SHADE, 0.7);
+    }
+    let (x, y) = if p.c.plain() { (x / 4 * 4, y / 8 * 8) } else { (x, y - 2) };
+    crate::widgets::one(p, w, (x, y, ww, h), None);
+}
+/// What could lie on the desktop: a click lays it in line, and it can be carried to its place.
+fn gallery(p: &mut Pen, at: usize) -> R {
+    let all = crate::widgets::KINDS;
+    let plain = p.c.plain();
+    let (cw, ch) = (62, if plain { 40 } else { 54 });
+    let (w, h) = (5 * cw + 12, 2 * ch + if plain { 24 } else { 36 });
+    let mut r = ((p.c.w - w) / 2, (p.c.h - h) / 2, w, h);
+    if plain {
+        r = (r.0 / 4 * 4, r.1 / 8 * 8, w, h);
+    }
+    p.float(r);
+    p.hit(r, Act::Nothing);
+    p.c.middle(r.0, r.1 + if plain { 0 } else { 8 }, w, "Widgets", TOP);
+    let quiet = p.quiet();
+    p.c.middle(r.0, r.1 + h - if plain { 8 } else { 13 }, w, "Click one, or carry it to its place", quiet);
+    for (i, k) in all.iter().enumerate() {
+        let (x, y) = (r.0 + 6 + i as i32 % 5 * cw, r.1 + if plain { 8 } else { 20 } + i as i32 / 5 * ch);
+        let act = Act::Kind(i);
+        let come = p.part(p.d.panel_since, 220., i as f32 * 24.);
+        let down = ((1. - over(come)) * 16.) as i32;
+        if i == at {
+            let soft = p.soft();
+            p.c.field(x + 2, y, cw - 4, ch - 3, soft, TOP, p.round);
+        }
+        if come > 0.3 {
+            p.icon(x + cw / 2 - 17, y + 4 + down, k.3, p.film(&act).or((i == at).then(|| (p.d.panel_since.elapsed().as_millis() / 90) as i32)), 1);
+            p.c.middle(x, y + ch - if plain { 8 } else { 13 }, cw, k.1, TOP);
+        }
+        p.hit((x, y, cw, ch), act);
+    }
+    r
+}
+/// Words for a widget.
+fn question(p: &mut Pen, n: usize, text: &str) -> R {
+    let kind = p.d.store.config.widgets.all().get(n).map(|w| w.kind.clone()).unwrap_or_default();
+    let (name, hint) = if kind == "picture" { ("Which picture?", "~/Pictures/cat.jpg") } else { ("What should it say?", "Water the plants") };
+    let plain = p.c.plain();
+    let (w, h) = (280.min(p.c.w - 8), if plain { 40 } else { 56 });
+    let mut r = ((p.c.w - w) / 2, (p.c.h - h) / 3, w, h);
+    if plain {
+        r = (r.0 / 4 * 4, r.1 / 8 * 8, w, h);
+    }
+    p.float(r);
+    p.hit(r, Act::Nothing);
+    let quiet = p.quiet();
+    p.c.text(r.0 + 10, r.1 + if plain { 0 } else { 8 }, name, TOP);
+    p.c.right(r.0 + w - 10, r.1 + if plain { 0 } else { 8 }, "Enter", quiet);
+    entry(p, (r.0 + 8, r.1 + if plain { 16 } else { 26 }, w - 16), text, hint, true);
+    r
+}
+
 /// What one wants to change quickly, and how the machine is.
 fn control(p: &mut Pen, at: usize) -> R {
     let all = p.d.controls();
-    let plain = p.c.plain();
-    let (w, tw, th, gap) = (
-        212,
-        if plain { 96 } else { 98 },
-        if plain { 16 } else { 31 },
-        if plain { 8 } else { 4 },
-    );
-    let down = (all.len() as i32 + 1) / 2;
+    let places = p.d.control_places(&all);
+    let (plain, tight) = (p.c.plain(), p.d.store.config.center.size != "expanded");
+    let cols = p.d.across() as i32 * 2;
+    let (tw, th, gap) = if plain { (44, 16, 8) } else { (47, 31, 4) };
+    let w = cols * (tw + gap) - gap + if plain { 16 } else { 12 };
+    let down = places.iter().map(|p| p.1 as i32 + 1).max().unwrap_or(0);
     let m = p.d.machine.clone();
-    let meters: Vec<(&str, f32, String)> = [
-        m.load
-            .map(|v| ("Processor", v, format!("{:.0}%", v * 100.))),
-        m.memory
-            .map(|(a, b)| ("Memory", a / b, format!("{a:.1} GB"))),
-        m.disk.map(|v| ("Disk", v, format!("{:.0}%", v * 100.))),
+    let mut meters: Vec<(&str, &str, f32, String)> = [
+        m.load.map(|v| ("Processor", "Load", v, format!("{:.0}%", v * 100.))),
+        m.memory.map(|(a, b)| ("Memory", "Mem", a / b, format!("{a:.1} GB"))),
+        m.disk.map(|v| ("Disk", "Disk", v, format!("{:.0}%", v * 100.))),
     ]
     .into_iter()
     .flatten()
     .collect();
-    let h = down * (th + gap) + meters.len() as i32 * if plain { 24 } else { 20 } + 22;
+    // with nothing to play there are only the two hands for the loudness
+    let slim = tight && !plain && p.d.media().is_none();
+    let third = p.d.store.config.look().glass != "off" && p.g.pixels;
+    let top = if plain { 40 } else { (if slim { 44 } else { 88 }) + if third { 16 } else { 0 } };
+    let (each, room) = (if plain { 24 } else { 20 }, p.c.h - 2 * p.g.ch / p.g.p - 4);
+    let lines = if tight {
+        !meters.is_empty() as i32
+    } else {
+        meters.truncate(((room - top - down * (th + gap) - 22) / each).max(0) as usize);
+        meters.len() as i32
+    };
+    let h = top + down * (th + gap) + lines * each + 22;
     let mut r = (p.c.w - w - 6, 2 * p.g.ch / p.g.p + 2, w, h);
     if plain {
         r = (r.0 / 4 * 4, r.1 / 8 * 8, w, h);
     }
     p.float(r);
     p.hit(r, Act::Nothing);
+    playing(p, (r.0 + 6, r.1 + if plain { 8 } else { 6 }, w - 12, top - gap), slim);
+    let rows = r.1 + top + if plain { 8 } else { 6 };
+    let left = r.0 + if plain { 8 } else { 6 };
     let since = p.d.panel_since.elapsed().as_secs_f32() * 1000.;
-    for (i, it) in all.iter().enumerate() {
-        let (x, y) = (
-            r.0 + 6 + i as i32 % 2 * (tw + gap),
-            r.1 + if plain { 8 } else { 6 } + i as i32 / 2 * (th + gap),
-        );
-        let (here, on) = (i == at, it.icon == "on");
+    let held = p.d.tile_held();
+    for (i, (c, k)) in all.iter().zip(&places).enumerate() {
+        let (x, y) = (left + k.0 as i32 * (tw + gap), rows + k.1 as i32 * (th + gap));
+        let tw = k.2 as i32 * (tw + gap) - gap;
         let act = Act::Control(i);
-        let (mut a, mut b) = if on { (GROUND, GROUND) } else { (TOP, if p.paper { QUIET } else { TEXT }) };
-        if plain {
-            p.c.rect(x, y, tw, th, if on { SEL } else if here { DEEP } else { GROUND });
-            if here {
-                p.c.text(x, y + 1, ">", if on { GROUND } else { TOP });
+        if held.is_some_and(|h| h.0 == i) {
+            // its place stays free as long as it is carried
+            if !plain {
+                let soft = p.soft();
+                p.c.frame(x + 2, y + 2, tw - 4, th - 4, soft);
             }
-        } else {
-            // they come one after the other, and give way under the finger
-            let come = if p.d.lively() { ((since - i as f32 * 20.) / 170.).clamp(0., 1.) } else { 1. };
-            let less = ((1. - over(come)) * 14.) as i32 + (p.pressed(&act) * 2.5).round() as i32;
-            let (x, y, tw, th) = (x + less, y + less / 2, tw - 2 * less, th - less / 2 * 2);
-            let edge = if here || p.at(&act) || p.paper { TOP } else { QUIET };
-            let flip = p.d.flips.iter().rev().find(|f| f.0 == i).map(|f| out(part(f.1, motion::FLIP)));
-            p.c.field(x, y, tw, th, if on && flip.is_none() { SEL } else { GROUND }, edge, p.round);
-            if let Some(t) = flip.filter(|_| on) {
-                // the colour runs in from the left
-                p.c.rect(x + 1, y + 2, ((tw - 2) as f32 * t) as i32, th - 4, SEL);
-                if t < 0.5 {
-                    (a, b) = (TOP, TOP);
-                }
-            } else if let Some(t) = flip.filter(|_| it.what != Do::Command("settings")) {
-                let w = ((tw - 2) as f32 * (1. - t)) as i32;
-                p.c.rect(x + 1, y + 2, w, th - 4, if p.paper { LIFT } else { DEEP });
-            }
-            if here {
-                p.c.frame(x + 3, y + 3, tw - 6, th - 6, if on { GROUND } else { TOP });
-            }
-            if come < 0.5 {
-                p.hit((x, y, tw, th), act);
-                continue;
-            }
+            p.hit((x, y, tw, th), act);
+            continue;
         }
-        let cut = |t: &str| t.chars().take(14).collect::<String>();
-        let (n, l) = (p.say(&cut(&it.name)), p.say(&cut(&it.line)));
-        p.c.text(x + 8, y + if plain { 1 } else { 7 }, &n, a);
-        p.c.text(x + 8, y + if plain { 9 } else { 17 }, &l, b);
+        // they come one after the other, and give way under the finger
+        let come = if p.d.lively() && !plain { ((since - i as f32 * 20.) / 170.).clamp(0., 1.) } else { 1. };
+        let less = ((1. - over(come)) * 14.) as i32 + if plain { 0 } else { (p.pressed(&act) * 2.5).round() as i32 };
+        let less = less.min(tw / 3);
+        let flip = p.d.flips.iter().rev().find(|f| f.0 == i).map(|f| out(part(f.1, motion::FLIP)));
+        tile(p, c, (x + less, y + less / 2, tw - 2 * less, th - less / 2 * 2), i == at, p.at(&act) || held.is_some() && p.d.over.as_ref() == Some(&act), flip, come >= 0.5);
         p.hit((x, y, tw, th), act);
     }
-    let mut y = r.1 + if plain { 9 } else { 10 } + down * (th + gap);
-    for (name, v, value) in meters {
-        let v = v * over(p.part(p.d.panel_since, 420., 120.));
-        let name = p.say(name);
-        p.c.text(r.0 + 8, y, &name, TEXT);
-        p.c.right(r.0 + w - 8, y, &value, TOP);
-        for i in 0..28 {
-            let on = (i as f32) < v * 28.;
-            p.c.rect(
-                r.0 + 8 + i * 7,
-                y + 10,
-                6,
-                4,
-                if on {
-                    if p.paper {
-                        TOP
-                    } else {
-                        TEXT
-                    }
-                } else if p.paper {
-                    LIFT
-                } else {
-                    DEEP
-                },
-            );
+    let mut y = rows + 4 + down * (th + gap);
+    let grow = p.part(p.d.panel_since, 420., 120.);
+    let quiet = if p.paper { LIFT } else { DEEP };
+    let ink = if p.paper { TOP } else { TEXT };
+    let n = meters.len().max(1) as i32;
+    for (i, (long, name, v, value)) in meters.iter().enumerate() {
+        let v = v * over(grow);
+        let (x, w) = if tight { (left + 2 + i as i32 * ((w - 12) / n), (w - 12) / n - 8) } else { (left + 2, w - 16) };
+        let name = p.say(if tight { name } else { long });
+        p.c.text(x, y, &name, TEXT);
+        p.c.right(x + w, y, value.trim_end_matches(" GB"), TOP);
+        let most = w / 7;
+        for i in 0..most {
+            p.c.rect(x + i * 7, y + 10, 6, 4, if (i as f32) < v * most as f32 { ink } else { quiet });
         }
-        y += if plain { 24 } else { 20 };
+        if !tight {
+            y += each;
+        }
     }
-    let foot: String = p.d.host.chars().take(32).collect();
-    p.c.text(r.0 + 8, y, &foot, if p.paper { QUIET } else { TEXT });
+    y += tight as i32 * lines * each;
+    // what it is that is pointed at: an icon alone does not say it
+    let i = if let Some(Act::Control(i)) = p.d.over { i } else { at };
+    let foot = match (&held, all.get(i)) {
+        (Some(h), _) if h.2 => "Let go: it is taken away".into(),
+        (Some(_), _) => "Outside it is taken away".into(),
+        (_, Some(c)) if tight => format!("{}: {}", c.it.name, c.it.line),
+        _ => p.d.host.clone(),
+    };
+    let (foot, ink) = (short(p, &foot, w - 16), if tight { TOP } else if p.paper { QUIET } else { TEXT });
+    p.c.text(left + 2, y, &foot, ink);
+    if let Some((n, (x, y), _)) = held {
+        if let (Some(c), Some(k)) = (all.get(n), places.get(n)) {
+            let tw = k.2 as i32 * (tw + gap) - gap;
+            let (x, y) = (x.clamp(0, (p.c.w - tw).max(0)), y.clamp(0, (p.c.h - th).max(0)));
+            if plain {
+                tile(p, c, (x / 4 * 4, y / 8 * 8, tw, th), true, false, None, true);
+            } else {
+                p.c.shade(x + 4, y + 6, tw, th, SHADE, 0.7);
+                tile(p, c, (x, y - 2, tw, th), false, true, None, true);
+            }
+        }
+    }
     r
+}
+/// One field of it: an icon, or the icon and words.
+fn tile(p: &mut Pen, c: &crate::desk::Control, (x, y, w, h): R, here: bool, over: bool, flip: Option<f32>, full: bool) {
+    let on = c.it.icon == "on";
+    let (mut a, mut b) = if on { (GROUND, GROUND) } else { (TOP, if p.paper { QUIET } else { TEXT }) };
+    if p.c.plain() {
+        let most = if c.wide { 11 } else { 5 };
+        let cut = |t: &str| t.chars().take(most).collect::<String>();
+        p.c.rect(x, y, w, h, if on { SEL } else if here || over { DEEP } else { GROUND });
+        if here {
+            p.c.text(x, y + 1, ">", if on { GROUND } else { TOP });
+        }
+        let (n, l) = (p.say(&cut(&c.it.name)), p.say(&cut(&c.it.line)));
+        p.c.text(x + 8, y + 1, &n, a);
+        p.c.text(x + 8, y + 9, &l, b);
+        return;
+    }
+    let edge = if here || over || p.paper { TOP } else { QUIET };
+    p.c.field(x, y, w, h, if on && flip.is_none() { SEL } else { GROUND }, edge, p.round);
+    if let Some(t) = flip.filter(|_| on) {
+        // the colour runs in from the left
+        p.c.rect(x + 1, y + 2, ((w - 2) as f32 * t) as i32, h - 4, SEL);
+        if t < 0.5 {
+            (a, b) = (TOP, TOP);
+        }
+    } else if let Some(t) = flip.filter(|_| c.id != "settings") {
+        p.c.rect(x + 1, y + 2, ((w - 2) as f32 * (1. - t)) as i32, h - 4, if p.paper { LIFT } else { DEEP });
+    }
+    if here {
+        p.c.frame(x + 3, y + 3, w - 6, h - 6, if on { GROUND } else { TOP });
+    }
+    if !full {
+        return;
+    }
+    if over {
+        // the right edge can be taken to make it wide or small
+        for k in 0..3 {
+            p.c.rect(x + w - 3, y + h / 2 - 4 + k * 4, 1, 2, a);
+        }
+    }
+    let hop = flip.map_or(0, |t| ((t * std::f32::consts::PI).sin() * 4.) as i32);
+    let s = knob(c.id);
+    let sx = if c.wide { x + 8 } else { x + (w - 15) / 2 };
+    for (j, row) in s.iter().enumerate() {
+        for (i, _) in row.bytes().enumerate().filter(|d| d.1 == b'#') {
+            p.c.dot(sx + i as i32, y + (h - 15) / 2 + j as i32 - hop, a);
+        }
+    }
+    if c.wide {
+        let (n, l) = (p.say(&c.it.name), p.say(&c.it.line));
+        let (n, l) = (short(p, &n, w - 34), short(p, &l, w - 34));
+        p.c.text(x + 29, y + 7, &n, a);
+        p.c.text(x + 29, y + 17, &l, b);
+    }
+}
+/// Its pictures, 15 by 15.
+fn knob(id: &str) -> [&'static str; 15] {
+    match id {
+        "hear" => ["....#######....", "...#########...", "..###.....###..", ".###.......###.", ".##.........##.", "###.........###", "###.........###", "###.........###", "####.......####", "####.......####", "####.......####", "####.......####", "####.......####", ".###.......###.", "..............."],
+        "look" => ["......#........", "....##.........", "..####.........", "..###..........", ".####..........", ".####..........", "#####..........", "######.........", "######.........", ".######........", ".########....#.", "..###########..", "..###########..", "....#######....", "......###......"],
+        "color" => [".......#.......", ".......#.......", "......###......", "......###......", ".....#####.....", "....#######....", "...#########...", "...#########...", "..##..#######..", "..##..#######..", "..##..#######..", "...###.#####...", "...#########...", "....#######....", "......###......"],
+        "wallpaper" => ["...............", "###############", "#.............#", "#........###..#", "#........###..#", "#........###..#", "#....#...###..#", "#...###.......#", "#..#####...#..#", "#.#######.###.#", "###############", "###############", "###############", "###############", "..............."],
+        "dock" => ["...............", "###############", "#.............#", "#.............#", "#.............#", "#.............#", "#.............#", "#.............#", "#.............#", "#.###.###.###.#", "#.###.###.###.#", "#.###.###.###.#", "#.............#", "###############", "..............."],
+        "tiles" => ["...............", "#######.#######", "#######.#######", "##...##.#######", "##...##.#######", "##...##.#######", "##...##.#######", "##...##........", "##...##.#######", "##...##.#######", "##...##.#######", "##...##.#######", "#######.#######", "#######.#######", "..............."],
+        "stage" => ["...............", "...............", "###............", "###..#########.", "###..#.......#.", ".....#.......#.", "###..#.......#.", "###..#.......#.", "###..#.......#.", ".....#.......#.", "###..#.......#.", "###..#########.", "###............", "...............", "..............."],
+        "focus" => ["#####.....#####", "#.............#", "#.............#", "#.............#", "#.............#", ".....#####.....", ".....#####.....", ".....#####.....", ".....#####.....", ".....#####.....", "#.............#", "#.............#", "#.............#", "#.............#", "#####.....#####"],
+        "lines" => ["...............", "...............", ".#############.", "#.............#", "#.............#", "#.###########.#", "#.............#", "#.###########.#", "#.............#", "#.###########.#", "#.............#", "#.............#", ".#############.", "......###......", "...#########..."],
+        "glass" => ["###########....", "#.........#....", "#.........#....", "#.........#....", "#.........#####", "#....#.#.##...#", "#.....#.#.#...#", "#....#.#.##...#", "#.....#.#.#...#", "#....#.#.##...#", "###########...#", "....#.........#", "....#.........#", "....#.........#", "....###########"],
+        "motion" => ["...............", "...............", "...............", "..###...####...", ".......######..", ".......#######.", ".......#######.", "#####..########", ".......#######.", ".......#######.", ".......######..", "..###...####...", "...............", "...............", "..............."],
+        "widgets" => ["...............", ".######.######.", ".######.######.", ".######.##..##.", ".######.##..##.", ".######.######.", ".######.######.", "...............", ".######.######.", ".######.######.", ".##..##.######.", ".##..##.######.", ".######.######.", ".######.######.", "..............."],
+        "clock" => [".....#####.....", "...#########...", "..##.......##..", ".##....#....##.", ".#.....#.....#.", "##.....#.....##", "##.....#.....##", "##.....####..##", "##...........##", "##...........##", ".#...........#.", ".##.........##.", "..##.......##..", "...#########...", ".....#####....."],
+        _ => ["......###......", "......###......", "..##.#####.##..", "..###########..", "...#########...", "..####...####..", "#####.....#####", "#####.....#####", "#####.....#####", "..####...####..", "...#########...", "..###########..", "..##.#####.##..", "......###......", "......###......"],
+    }
+}
+
+/// What plays, with the hands for it, and how loud.
+fn playing(p: &mut Pen, (x, y, w, h): R, slim: bool) {
+    let d = p.d;
+    let (plain, quiet, soft, ink) = (p.c.plain(), p.quiet(), p.soft(), p.ink());
+    let m = d.media();
+    if !plain {
+        let line = if p.paper { TOP } else { QUIET };
+        p.c.field(x, y, w, h, GROUND, line, p.round);
+    }
+    p.hit((x, y, w, h), Act::Media(3));
+    let (tx, plays) = (if plain { x + 4 } else { x + 48 }, m.as_ref().is_some_and(|m| m.plays));
+    let t = d.begun.elapsed().as_secs_f32();
+    let turn = if plays && d.lively() { (t * 11.).floor() / 11. * 2.2 } else { 0.4 };
+    if !plain && !slim {
+        let cover = m.as_ref().and_then(|m| m.cover.clone());
+        crate::music::record(p, (x + 6, y + 6, 30), cover.as_ref().map(|c| (&d.pics, c.as_str())), turn, 1.);
+    }
+    let (title, by) = m.as_ref().map_or(("Nothing plays".into(), "Music"), |m| (m.title.clone(), m.by.as_str()));
+    let room = x + w - tx - 62;
+    if !slim {
+        let (title, by) = (short(p, &title, room), short(p, by, room));
+        p.c.text(tx, y + if plain { 0 } else { 9 }, &title, TOP);
+        p.c.text(tx, y + if plain { 8 } else { 21 }, &by, quiet);
+        crate::widgets::buttons(p, x + w - 60, y + if plain { 0 } else { 11 }, plays);
+    }
+    if let Some(m) = m.filter(|m| m.long > 0. && !plain) {
+        let r = (x + 8, y + 40, w - 16, 2);
+        p.c.rect(r.0, r.1, r.2, r.3, soft);
+        p.c.rect(r.0, r.1, ((m.at / m.long).clamp(0., 1.) * r.2 as f64) as i32, r.3, ink);
+        p.hit((r.0, r.1 - 3, r.2, 8), Act::Media(5));
+        d.seeker.set(r);
+    }
+    // how loud everything is, and the small sounds; and how clear the glass
+    let (c, look) = (&d.store.config.sound, d.store.config.look());
+    let mut all = vec![c.volume, if c.cues { c.cue_volume } else { 0 }];
+    if p.g.pixels && look.glass != "off" {
+        all.push(look.clear);
+    }
+    for (n, v) in all.into_iter().enumerate() {
+        let v = v.clamp(0, 100) as i32;
+        let act = Act::Media([4, 6, 7][n]);
+        let lies = [&d.slider, &d.cue_slider, &d.clear_slider][n];
+        if plain {
+            let sy = y + 16 + 8 * n as i32;
+            p.c.text(x + 4, sy, ["Sound", "Clicks", "Glass"][n], quiet);
+            let r = (x + 40, sy, w - 50, 11);
+            for i in 0..20 {
+                let (a, b) = (r.0 + i * r.2 / 20, r.0 + (i + 1) * r.2 / 20 - 1);
+                p.c.rect(a, sy + 1, b - a, 7, if i * 5 < v { ink } else { soft });
+            }
+            p.hit((r.0 - 3, sy - 1, r.2 + 6, 8), act);
+            lies.set(r);
+            continue;
+        }
+        let sy = y + if slim { 4 } else { 47 } + 16 * n as i32;
+        let near = p.at(&act);
+        let held = d.holds(&act);
+        // one long pill, its sign inside, a knob that grows under the finger
+        let (px, pw, ph) = (x + 8, w - 16, 13);
+        let r = (px + 18, sy, pw - 24, ph);
+        let knob = r.0 + r.2 * v / 100;
+        p.c.field(px, sy, pw, ph, soft, soft, true);
+        p.c.field(px, sy, knob + 3 - px, ph, ink, ink, true);
+        // with music the pill is full of small waves
+        if n == 0 && plays && d.lively() {
+            for i in 0..(knob - r.0 - 4) / 3 {
+                let k = ((t * 7. + i as f32 * 0.9).sin() * (t * 2.3 + i as f32 * 0.37).sin() * 3.).abs() as i32 + 1;
+                p.c.rect(r.0 + i * 3, sy + ph / 2 - k / 2, 1, k, if p.paper { soft } else { QUIET });
+            }
+        }
+        let (kw, up) = if held { (8, 1) } else if near { (7, 1) } else { (5, 0) };
+        p.c.field(knob - kw / 2, sy - up, kw, ph + 2 * up, TOP, if p.paper { GROUND } else { TOP }, true);
+        let on = if p.paper { GROUND } else { DEEP };
+        let swing = if (held || near) && d.lively() { ((t * 12.).sin() * 1.4).round() as i32 } else { 0 };
+        let sign: &[&str] = match (n, v) {
+            (0, 0) => &["..#......", ".##..#.#.", "###...#..", "###..#.#.", ".##......", "..#......"],
+            (0, 1..=45) => &["..#......", ".##......", "###.#....", "###.#....", ".##......", "..#......"],
+            (0, _) => &["..#...#..", ".##.#..#.", "###..#.#.", "###..#.#.", ".##.#..#.", "..#...#.."],
+            (1, 0) => &["#...#....", ".#.###...", "..#####..", "..##.##..", ".####.##.", "....#...#"],
+            (1, _) => &["....#....", "...###...", "..#####..", "..#####..", ".#######.", "....#...."],
+            _ => &["..#####..", ".#..#..#.", ".#.#...#.", ".##...##.", ".#...#.#.", "..#####.."],
+        };
+        for (j, l) in sign.iter().enumerate() {
+            // the bell hangs from its top, the others only tremble
+            let dx = if n == 1 { swing * (j as i32 - 1).signum() } else { 0 };
+            for (i, _) in l.bytes().enumerate().filter(|b| b.1 == b'#') {
+                p.c.rect(px + 4 + i as i32 + dx, sy + 3 + j as i32, 1, 1, on);
+            }
+        }
+        if near || held {
+            let s = v.to_string();
+            let wide = s.len() as i32 * 6;
+            if knob + 10 + wide < px + pw {
+                p.c.text(px + pw - wide - 4, sy + 3, &s, TOP);
+            }
+        }
+        p.hit((px, sy - 1, pw, ph + 3), act);
+        lies.set(r);
+    }
 }
 
 fn window(p: &mut Pen, w: &Win, front: bool) -> Option<Cursor> {
+    if p.glass < 2 || p.c.still {
+        return window_in(p, w, front);
+    }
+    // drawn as always; then whatever is only ground lets through what lies below, and letters and icons stay sharp
+    let r = whole(frame_of(w, &p.g), &p.g, &p.c);
+    let mut soft = p.seen(r);
+    motion::blur(&mut soft, r.2, r.3, 2);
+    let (paper, white) = (p.paper, [255; 3]);
+    soft.iter_mut().for_each(|b| *b = if paper { mix(*b, white, 0.2) } else { b.map(|v| if v > 120 { 120 + (v - 120) / 3 } else { v }) });
+    p.under = Some((r, soft));
+    p.c.solid = vec![false; p.c.a.len()];
+    let k = window_in(p, w, front);
+    let solid = std::mem::take(&mut p.c.solid);
+    if let Some((r, soft)) = p.under.take() {
+        let pal = &p.d.pal;
+        let n = p.c.photos.len();
+        if n < 190 {
+            let (mut v, mut any) = (vec![0u8; soft.len() * 3], false);
+            for (i, b) in soft.iter().enumerate() {
+                let at = ((r.1 + i as i32 / r.2) * p.c.w + r.0 + i as i32 % r.2) as usize;
+                let l = p.c.a[at];
+                if matches!(l, GROUND | LIFT | TERM) && !solid[at] {
+                    v[i * 3..i * 3 + 3].copy_from_slice(&coated(*b, pal[l as usize], paper, p.d.store.config.look().clear));
+                    p.c.a[at] = PHOTO + n as u8;
+                    any = true;
+                }
+            }
+            if any {
+                let g = p.g.p;
+                p.c.photos.push(Photo { x: r.0, y: r.1, w: r.2, h: r.3, show: (r.2 * g, r.3 * g), rgb: std::sync::Arc::new(v), quick: false });
+            }
+        }
+    }
+    k
+}
+/// A coat of colour on glass: thin enough to see that there is something below, thick enough to read on.
+fn coated(below: Rgb, base: Rgb, paper: bool, clear: i64) -> Rgb {
+    mix(below, base, thick(clear, if paper { 0.34 } else { 0.40 })).map(|v| v & 0xFC)
+}
+fn window_in(p: &mut Pen, w: &Win, front: bool) -> Option<Cursor> {
     let g = p.g;
     let look = p.d.store.config.look();
     let (x, y, ww, h) = frame_of(w, &g);
     let bar = 2 * g.ch / g.p - 1;
     let r = (x, y, ww, h);
-    if p.glass < 2 {
-        p.clear(r);
-    }
+    p.clear(r);
     p.shadow(r);
     let term = matches!(w.inside, Inside::Shell(_));
     let inside = if term { TERM } else { GROUND };
@@ -773,12 +1248,8 @@ fn window(p: &mut Pen, w: &Win, front: bool) -> Option<Cursor> {
     } else {
         QUIET
     };
-    let glass = p.glass == 2 && term;
-    if glass {
-        p.pane(r, TERM, Some(edge), 0.80);
-    } else {
-        p.c.field(x, y, ww, h, inside, edge, p.round);
-    }
+    let glass = p.glass == 2;
+    p.c.field(x, y, ww, h, inside, edge, p.round);
     p.hit(r, Act::Inside(w.id));
     // the edges, a little wider than they look
     for (r, l, q, b) in [
@@ -885,7 +1356,7 @@ fn window(p: &mut Pen, w: &Win, front: bool) -> Option<Cursor> {
         Inside::Shell(t) => {
             let (ix, iy) = inner(w, &g);
             if sized(t, &g) {
-                letters(p, t, (ix, iy, w.w - 2, w.h - 3), front);
+                letters(p, t, (ix, iy, w.w - 2, w.h - 3), front, glass);
                 return None;
             }
             let k = t.draw(&mut p.buf, ix, iy, w.w - 2, w.h - 3, &p.d.colors);
@@ -929,6 +1400,8 @@ fn sign(name: &str) -> [&'static str; 8] {
         "down" => ["....#....", "....#....", "....#....", ".#..#..#.", "..#.#.#..", "...###...", "....#....", "#########"],
         "picture" => ["#########", "#.......#", "#.##....#", "#.##..#.#", "#....####", "#.#.#####", "#########", "........."],
         "music" => ["...#####.", "...#...#.", "...#...#.", "...#...#.", ".###.###.", "####.###.", ".##...#..", "........."],
+        "book" => [".########", "#.......#", "#.#####.#", "#.......#", "#.......#", "#.#######", "#.......#", ".########"],
+        "ribbon" => ["..#####..", "..#####..", "..#####..", "..#####..", "..#####..", "..#####..", "..##.##..", "..#...#.."],
         "disk" => [".#######.", "#.......#", "#.......#", "#########", "#.......#", "#.....#.#", "#########", "........."],
         "trash" => ["...###...", "#########", ".#.....#.", ".#.#.#.#.", ".#.#.#.#.", ".#.#.#.#.", ".#.....#.", ".#######."],
         "notes" => [".#######.", ".#.....#.", ".#.###.#.", ".#.....#.", ".#.###.#.", ".#.....#.", ".#######.", "........."],
@@ -946,12 +1419,29 @@ fn sign(name: &str) -> [&'static str; 8] {
         "turn" => ["...###.#.", "..#...##.", ".#...###.", ".#.......", ".#.....#.", "..#...#..", "...###...", "........."],
         "play" => ["..#......", "..###....", "..#####..", "..######.", "..#####..", "..###....", "..#......", "........."],
         "pause" => ["..##.##..", "..##.##..", "..##.##..", "..##.##..", "..##.##..", "..##.##..", "..##.##..", "........."],
+        "first" => [".#....#..", ".#...##..", ".#..###..", ".#.####..", ".#..###..", ".#...##..", ".#....#..", "........."],
+        "last" => ["..#....#.", "..##...#.", "..###..#.", "..####.#.", "..###..#.", "..##...#.", "..#....#.", "........."],
+        "heart" => [".........", "..##.##..", ".#######.", ".#######.", "..#####..", "...###...", "....#....", "........."],
+        "star" => ["....#....", "....#....", "#########", ".#######.", "..#####..", "..#####..", ".##...##.", ".#.....#."],
+        "mix" => [".........", "##....##.", "..#..#.##", "...##..#.", "...##..#.", "..#..#.##", "##....##.", "........."],
+        "again" => ["......#..", ".#######.", "#.....#..", "#.......#", "..#.....#", ".#######.", "..#......", "........."],
+        "look" => ["..###....", ".#...#...", "#.....#..", "#.....#..", ".#...#...", "..####...", ".....##..", "......##."],
+        "issue" => ["..#####..", ".#.....#.", "#.......#", "#...#...#", "#.......#", ".#.....#.", "..#####..", "........."],
+        "done" => ["..#####..", ".#.....#.", "#.....#.#", "#.#..#..#", "#..##...#", ".#.....#.", "..#####..", "........."],
+        "pull" => [".#.....#.", "###...###", ".#.....#.", ".#.....#.", ".#....#..", ".#.###...", "###......", ".#......."],
+        "commit" => [".........", "...###...", "..#...#..", "###...###", "..#...#..", "...###...", ".........", "........."],
+        "repo" => [".#######.", ".#.....#.", ".#.....#.", ".#.....#.", ".#######.", ".#.....#.", ".##.####.", "..#......"],
+        "tag" => ["#####....", "#...##...", "#.#..##..", "#.....##.", "##.....##", ".##...##.", "..##.##..", "...###..."],
+        "bell" => ["....#....", "...###...", "..#####..", "..#####..", "..#####..", ".#######.", ".........", "....#...."],
+        "user" => ["...###...", "..#####..", "..#####..", "...###...", ".........", ".#######.", "#########", "#########"],
+        "bad" => ["..#####..", ".#.....#.", "#.#...#.#", "#..#.#..#", "#...#...#", ".#.#.#.#.", "..#####..", "........."],
+        "runs" => ["..#####..", ".#..#..#.", "#...#...#", "#...###.#", "#.......#", ".#.....#.", "..#####..", "........."],
         "icons" => ["###...###", "###...###", "###...###", ".........", ".........", "###...###", "###...###", "###...###"],
         "list" => ["#.#######", ".........", "#.#######", ".........", ".........", "#.#######", ".........", "#.#######"],
         _ => [".#####...", ".#...##..", ".#...###.", ".#.....#.", ".#.....#.", ".#.....#.", ".#######.", "........."],
     }
 }
-fn mark(p: &mut Pen, name: &str, x: i32, y: i32, ink: u8) {
+pub fn mark(p: &mut Pen, name: &str, x: i32, y: i32, ink: u8) {
     for (j, row) in sign(name).iter().enumerate() {
         for (i, _) in row.bytes().enumerate().filter(|d| d.1 == b'#') {
             p.c.dot(x + i as i32, y + j as i32, ink);
@@ -967,7 +1457,7 @@ pub fn tools(p: &mut Pen, (x, y, w): (i32, i32, i32)) {
 }
 /// Something to press: one of the signs, or a word.
 pub fn tool(p: &mut Pen, id: u64, n: usize, x: i32, y: i32, name: &str, on: bool) {
-    const SIGNS: [&str; 11] = ["back", "next", "close", "write", "trash", "less", "more", "fit", "turn", "play", "pause"];
+    const SIGNS: [&str; 20] = ["back", "next", "close", "write", "trash", "less", "more", "fit", "turn", "play", "pause", "first", "last", "heart", "star", "mix", "again", "look", "list", "ribbon"];
     let is = SIGNS.iter().position(|s| *s == name);
     let (soft, line, quiet) = (p.soft(), p.line(), p.quiet());
     let w = if is.is_some() { 17 } else { p.c.wide(name) + 9 };
@@ -980,7 +1470,7 @@ pub fn tool(p: &mut Pen, id: u64, n: usize, x: i32, y: i32, name: &str, on: bool
     }
     let ink = if on { GROUND } else if over { TOP } else { quiet };
     match is {
-        Some(k) if p.c.plain() => p.c.text(x, y + 1, ["<", ">", "x", "+", "x", "-", "+", "#", "r", ">", "="][k], if over { TOP } else { quiet }),
+        Some(k) if p.c.plain() => p.c.text(x, y + 1, ["<", ">", "x", "+", "x", "-", "+", "#", "r", ">", "=", "<", ">", "v", "*", "m", "r", "?", "=", "#"][k], if over { TOP } else { quiet }),
         // it nods when the hand comes
         Some(_) => mark(p, name, x + 4, y + 4 + down - over as i32, ink),
         None => p.c.text(x + 5, y + if p.c.plain() { 1 } else { 5 }, name, if p.c.plain() && on { TOP } else { ink }),
@@ -1097,13 +1587,16 @@ fn folder(p: &mut Pen, id: u64, f: &Files, (x, y, w, h): R, front: bool) {
         p.c.rect(x + side - 1, y, 1, h, line);
         p.hit((x, y, side, h), Act::Nothing);
         p.c.text(x + 8, y + if plain { 0 } else { 5 }, "Places", quiet);
+        if let Some(k) = f.places.iter().position(|e| e.to == f.dir).filter(|k| y + 16 + (*k as i32 + 1) * step <= y + h) {
+            p.slab((id, "place"), (x + 4, y + 16 + k as i32 * step, side - 9, step - 1), soft, line);
+        }
         for (k, e) in f.places.iter().enumerate() {
             let (ry, act, here) = (y + 16 + k as i32 * step, Act::Place(id, k), e.to == f.dir);
             if ry + step > y + h {
                 break;
             }
-            if here || p.at(&act) {
-                p.c.field(x + 4, ry, side - 9, step - 1, soft, if here { line } else { soft }, p.round);
+            if !here && p.at(&act) {
+                p.c.field(x + 4, ry, side - 9, step - 1, soft, soft, p.round);
             }
             if !plain {
                 mark(p, e.sign, x + 9, ry + 3, if here { TOP } else { quiet });
@@ -1226,7 +1719,10 @@ fn folder(p: &mut Pen, id: u64, f: &Files, (x, y, w, h): R, front: bool) {
         }
         // under the hand each one shows what it is
         let (drop, held) = (((1. - over(come)) * 16.) as i32, (p.pressed(&act) * 2.) as i32);
-        p.c.icon(cx - 16, cy - drop + held, &film(e.icon, p.film(&act)), 1, p.paper);
+        match p.paints {
+            Some(_) => p.icon(cx - 16, cy - drop + held, &crate::icons::sheet(e.icon), p.film(&act), 1),
+            None => p.icon(cx - 16, cy - drop + held, e.icon, p.film(&act), 1),
+        };
         if let Some(t) = f.typing.as_ref().filter(|_| k == f.at) {
             let ww = (p.c.wide(t) + 24).clamp(60, 150).min(w - 8);
             entry(p, ((cx - ww / 2).clamp(x + 3, x + w - ww - 5), cy + 32, ww), t, "A name", true);
@@ -1246,7 +1742,13 @@ fn folder(p: &mut Pen, id: u64, f: &Files, (x, y, w, h): R, front: bool) {
 
 fn web(p: &mut Pen, w: &Win, t: &Page, alone: bool) {
     let g = p.g;
-    let r = page(w, &g, alone);
+    let (r, small) = (pane(w, &g, alone), page(w, &g, alone));
+    if t.app {
+        return match t.view() {
+            Some(f) => p.c.photo(r, f, (r.2 * g.p, r.3 * g.p)),
+            None => bubbles(p, r, if w.icon == "chat" { "Opening your chats" } else { "One moment" }),
+        };
+    }
     let (x, y) = (r.0, r.1 - TOOLS);
     p.c.rect(x, y, r.2, TOOLS, if p.paper { GROUND } else { LIFT });
     p.c.rect(x, y + TOOLS - 1, r.2, 1, if p.paper { TOP } else { QUIET });
@@ -1286,7 +1788,29 @@ fn web(p: &mut Pen, w: &Win, t: &Page, alone: bool) {
         p.c.rect(x + a, y + TOOLS - 2, b - a, 2, if p.paper { TOP } else { TEXT });
     }
     p.hit((bx - 4, y, 16, TOOLS), Act::Web(w.id, 2));
-    let (ax, aw) = (x + 54, r.2 - 60);
+    if t.plain {
+        let mac = cfg!(target_os = "macos");
+        p.c.text(x + 56, y + 5, if mac { "Sign in, then close this window" } else { "Sign in below, then close this window" }, ink);
+        return match t.view() {
+            Some(f) => p.c.photo(r, f, (r.2 * g.p, r.3 * g.p)),
+            None if mac => {
+                for (i, t) in ["An ordinary Firefox opens beside this.", "Sign in there. When you are in,", "come back and close this window."].iter().enumerate() {
+                    p.c.middle(r.0, r.1 + r.3 / 2 - 18 + i as i32 * 13, r.2, t, ink);
+                }
+            }
+            None => p.c.middle(r.0, r.1 + r.3 / 2, r.2, "Firefox is starting", ink),
+        };
+    }
+    let (ax, mut aw) = (x + 54, r.2 - 60);
+    if w.rack.is_some() {
+        // the bar with the tabs, there or not
+        aw -= 18;
+        let (bx, side) = (x + r.2 - 18, Act::Leaf(w.id, crate::tabs::SIDE));
+        let c = if p.at(&side) || small != r { ink } else { QUIET };
+        p.c.frame(bx, y + 4, 12, 9, c);
+        p.c.rect(bx + if small.0 == r.0 && small != r { 8 } else { 4 }, y + 4, 1, 9, c);
+        p.hit((bx - 3, y, 18, TOOLS), side);
+    }
     p.c.field(ax, y + 2, aw, 13, GROUND, if t.typing.is_some() { TOP } else { QUIET }, p.round);
     p.hit((ax, y, aw, TOOLS), Act::Web(w.id, 3));
     if p.at(&Act::Web(w.id, 3)) && t.typing.is_none() {
@@ -1310,13 +1834,86 @@ fn web(p: &mut Pen, w: &Win, t: &Page, alone: bool) {
             }
         }
     }
-    match &t.photo {
-        Some(f) => p.c.photo(r, f, (r.2 * g.p, r.3 * g.p)),
-        None => {
-            let t = if t.typing.is_some() { "" } else { "One moment" };
-            p.c.middle(r.0, r.1 + r.3 / 2, r.2, t, QUIET);
+    let all = r;
+    let r = small;
+    match t.view() {
+        Some(f) if !(t.url.is_empty() && t.typing.is_some()) => p.c.photo(r, f, (r.2 * g.p, r.3 * g.p)),
+        _ => {
+            if t.typing.is_none() {
+                p.c.middle(r.0, r.1 + r.3 / 2, r.2, "One moment", QUIET);
+            } else if r.3 > 80 && !p.c.plain() {
+                globe(p, r.0 + r.2 / 2, r.1 + r.3 / 2);
+            }
         }
     }
+    let Some(k) = &w.rack else { return };
+    let wide = p.d.store.config.web.tabs_wide.clamp(60, 200) as i32;
+    if small != all {
+        crate::tabs::bar(p, w.id, k, t, all, k.side, false);
+    } else {
+        let open = p.glide((w.id, "side"), k.peek as i32 as f32, 150.);
+        let seen = (wide as f32 * open) as i32;
+        if seen > 12 {
+            crate::tabs::bar(p, w.id, k, t, all, seen.max(60), true);
+        }
+    }
+    if let Some(s) = &t.typing {
+        crate::tabs::hits(p, w.id, k, s, (ax, y + TOOLS - 2, aw));
+    }
+}
+
+/// A world that turns, where no page is yet.
+fn globe(p: &mut Pen, x: i32, y: i32) {
+    let (ink, quiet) = (p.ink(), p.quiet());
+    let t = (p.d.begun.elapsed().as_secs_f32() * 10.).floor() / 10. * 0.5;
+    let big = 26f32;
+    for j in -26..=26i32 {
+        let half = (big * big - (j * j) as f32).max(0.).sqrt();
+        for s in [-1., 1.] {
+            p.c.rect(x + (half * s) as i32, y + j, 1, 1, ink);
+        }
+        // lines from pole to pole go round
+        for k in 0..4 {
+            let a = (t + k as f32 * 0.785) % std::f32::consts::PI;
+            p.c.rect(x + (half * a.cos()) as i32, y + j, 1, 1, quiet);
+        }
+        if j % 13 == 0 {
+            p.c.rect(x - half as i32, y + j, half as i32 * 2, 1, if j.abs() == 26 { ink } else { quiet });
+        }
+    }
+    // somebody small goes round it
+    let (a, far) = (t * 2.4, 36.);
+    if a.sin() > -0.55 {
+        p.c.rect(x + (a.cos() * far) as i32 - 1, y - (a.sin() * 9.) as i32 - 2, 4, 4, TOP);
+    }
+}
+/// Two who write to each other, until the chats are there.
+fn bubbles(p: &mut Pen, (x, y, w, h): R, say: &str) {
+    let (soft, ink, quiet) = (p.soft(), p.ink(), p.quiet());
+    let t = (p.d.begun.elapsed().as_secs_f32() * 15.).floor() / 15.;
+    let (cx, cy) = (x + w / 2, y + h / 2 - 12);
+    for (k, left, bw) in [(0, true, 54), (1, false, 40), (2, true, 34)] {
+        let u = ((t % 3.6) - k as f32 * 0.8).clamp(0., 0.35) / 0.35;
+        if u <= 0. {
+            continue;
+        }
+        let (u, bh) = (spring(u), 17);
+        let (w1, h1) = (((bw as f32) * u) as i32, ((bh as f32) * u) as i32);
+        let by = cy - 30 + k * 23 + bh - h1;
+        let bx = if left { cx - 44 } else { cx + 44 - w1 };
+        p.c.field(bx, by, w1, h1, if left { soft } else { SEL }, ink, true);
+        for d in 0..3 {
+            let up = ((t * 7. - d as f32 * 0.9 + k as f32).sin() * 2.2).max(0.) as i32;
+            if u > 0.9 {
+                p.c.rect(bx + w1 / 2 - 8 + d * 6, by + 8 - up, 3, 3, if left { TOP } else { GROUND });
+            }
+        }
+    }
+    p.c.middle(x, cy + 50, w, say, quiet);
+}
+fn spring(t: f32) -> f32 {
+    let t = t - 1.;
+    1. + 2.7 * t * t * t + 1.7 * t * t
 }
 
 /// Fills a title bar inside its frame, round corners and all.
@@ -1434,7 +2031,7 @@ fn bar(p: &mut Pen) {
     if r - 26 > x {
         // two sliders: the control center
         r -= 12;
-        let open = matches!(d.mode, Mode::Control { .. });
+        let open = matches!(d.mode, Mode::Control { .. } | Mode::Tile { .. });
         if open {
             p.c.rect(r - 4, 0, 20, h - 1, SEL);
         } else if p.at(&Act::Center) && !p.c.plain() {
@@ -1490,44 +2087,48 @@ fn dock(p: &mut Pen) {
     let c = &d.store.config.dock;
     let n = apps.len() as i32;
     // the trash stands apart
-    let apart = |id: &String| d.store.config.apps[id].command == "@trash";
+    let apart = |id: &String| d.store.config.apps.get(id).is_some_and(|a| a.command == "@trash");
     let last = apps.iter().position(apart).is_some_and(|i| i as i32 == n - 1);
     let gap = 8 * last as i32;
+    // many icons stand closer, and are smaller
+    let step = d.dock_step(apps.len());
+    let st = step as f32;
+    let high = 44 - (42 - step) * 34 / 42;
     let front = d.front().map(|i| d.wins[i].icon.clone());
     let up = c.place != "bottom";
     let bar = 2 * p.g.ch / p.g.p;
-    let rest = n * 42 + 6 + gap;
+    let rest = n * step + 6 + gap;
     if n == 0 || rest > if up { p.c.h - bar } else { p.c.w } {
         return;
     }
     // as it is at rest: where each one begins
-    let first = if up { bar + (p.c.h - bar - rest) / 2 } else { (p.c.w - rest) / 2 };
-    let base = |i: usize| (first + 3 + i as i32 * 42 + if last && i as i32 == n - 1 { gap } else { 0 }) as f32;
+    let middle = d.dock_middle();
+    let base = |i: usize| (middle + d.spots.get(i).filter(|s| s.0 == apps[i]).map_or((i as i32 * step) as f32 - (rest - 6) as f32 / 2., |s| s.1)).round();
     // the pointer makes the ones near it larger; they push the others aside, and stay under it themselves
     let hand = (if up { d.pointer.1 } else { d.pointer.0 }) as f32 / p.g.p as f32;
     let size: Vec<f32> = (0..apps.len())
         .map(|i| {
-            let far = (hand - base(i) - 21.).abs() / 42. / 2.6;
+            let far = (hand - base(i) - st / 2.).abs() / st / 2.6;
             let near = if far < 1. { (far * std::f32::consts::FRAC_PI_2).cos().powi(2) } else { 0. };
             let z = 1. + c.grow.clamp(0, 150) as f32 / 100. * d.swell * near;
             // sixteenths: so that a small step of the hand does not change everything
             (z * 16.).round() / 16.
         })
         .collect();
-    let left: f32 = (0..apps.len()).map(|i| 42. * (size[i] - 1.) * ((hand - base(i)) / 42.).clamp(0., 1.)).sum();
+    let left: f32 = (0..apps.len()).map(|i| st * (size[i] - 1.) * ((hand - base(i)) / st).clamp(0., 1.)).sum();
     let mut place = vec![];
     let mut more = -left;
     for (i, z) in size.iter().enumerate() {
         place.push(base(i) + more);
-        more += 42. * (z - 1.);
+        more += st * (z - 1.);
     }
-    let (from, to) = (place[0] as i32 - 3, (place[apps.len() - 1] + 42. * size[apps.len() - 1]) as i32 + 3);
+    let (from, to) = (place[0] as i32 - 3, (place[apps.len() - 1] + st * size[apps.len() - 1]) as i32 + 3);
     let (x, y) = match c.place.as_str() {
         "left" => (3, from),
-        "right" => (p.c.w - 47, from),
-        _ => (from, p.c.h - 48),
+        "right" => (p.c.w - 3 - high, from),
+        _ => (from, p.c.h - 4 - high),
     };
-    let r = if up { (x, y, 44, to - from) } else { (x, y, to - from, 44) };
+    let r = if up { (x, y, high, to - from) } else { (x, y, to - from, high) };
     if c.frame {
         let edge = if p.paper { TOP } else { TEXT };
         let fill = if p.paper { GROUND } else { LIFT };
@@ -1556,19 +2157,25 @@ fn dock(p: &mut Pen) {
     for (i, id) in apps.iter().enumerate() {
         let a = &d.store.config.apps[id];
         let (at, z) = (place[i], size[i]);
-        let wide_one = (42. * z).round() as i32;
+        let wide_one = (st * z).round() as i32;
         let k = at.round() as i32;
         let (ix, iy) = if up { (x + 1, k) } else { (k, y + 1) };
-        let (cell_w, cell_h) = if up { (42, wide_one) } else { (wide_one, 42) };
+        let (cell_w, cell_h) = if up { (high - 2, wide_one) } else { (wide_one, high - 2) };
         let on = chosen == Some(i);
         if last && i as i32 == n - 1 && i > 0 {
             let l = if p.paper { TOP } else { QUIET };
-            let (s, long) = (if p.paper { 0 } else { 6 }, if p.paper { 44 } else { 32 });
+            let (s, long) = (if p.paper { 0 } else { 6 }, if p.paper { high } else { high - 12 });
             if up {
                 p.c.rect(x + s, iy - 5, long, 1, l);
             } else {
                 p.c.rect(ix - 5, y + s, 1, long, l);
             }
+        }
+        // the one in the hand leaves its place open
+        if d.taken() == Some(id.as_str()) {
+            let soft = p.soft();
+            p.c.field(ix + 4, iy + 4, cell_w - 8, cell_h - 8, soft, QUIET, p.round);
+            continue;
         }
         // on paper the one in front is turned over
         let ink = p.paper && !on && front.as_ref() == Some(&a.icon);
@@ -1579,7 +2186,7 @@ fn dock(p: &mut Pen) {
             p.c.field(ix + 1, iy + 1, cell_w - 2, cell_h - 2, DEEP, TOP, p.round);
         }
         if d.wins.iter().any(|w| w.icon == a.icon) {
-            p.c.rect(ix + cell_w / 2 - 2, iy + if up { cell_h - 4 } else { 38 }, 4, 2, if ink { GROUND } else { TOP });
+            p.c.rect(ix + cell_w / 2 - 2, iy + cell_h - 4, 4, 2, if ink { GROUND } else { TOP });
         }
         // a program that starts hops twice, one that is pressed gives way
         let hop = d.hops.iter().rev().find(|h| h.0 == a.icon).map_or(0., |h| {
@@ -1588,36 +2195,49 @@ fn dock(p: &mut Pen) {
         });
         let held = p.pressed(&Act::Dock(i));
         let z2 = z * (1. - 0.16 * held);
-        let g = film(&a.icon, p.film(&Act::Dock(i)));
-        let side = 34. * z2;
+        let step_of = p.film(&Act::Dock(i));
+        let small = (step - 8) as f32 / 34.;
+        let z3 = z2 * small;
+        let side = 34. * z3;
         let mut top = iy;
-        if p.c.plain() || (z2 == 1. && hop < 0.5) {
-            p.c.icon(ix + 5, iy + 3, &g, 1, p.paper);
+        if p.c.plain() || (z3 == 1. && hop < 0.5) {
+            p.icon(ix + 5, iy + 3, &a.icon, step_of, 1);
         } else {
             // it stands on the edge of the screen and grows away from it
             let (sx, sy) = match c.place.as_str() {
                 "left" => (x as f32 + 5. + hop, at + (wide_one as f32 - side) / 2.),
-                "right" => (x as f32 + 39. - side - hop, at + (wide_one as f32 - side) / 2.),
-                _ => (at + (wide_one as f32 - side) / 2., y as f32 + 37. - side - hop),
+                "right" => (x as f32 + high as f32 - 5. - side - hop, at + (wide_one as f32 - side) / 2.),
+                _ => (at + (wide_one as f32 - side) / 2., y as f32 + high as f32 - 7. - side - hop),
             };
-            p.stamp(sx, sy, z2, &g);
+            match p.fine(&a.icon, step_of) {
+                Some(g) => p.press_in(sx, sy, z3, &g),
+                None => p.stamp(sx, sy, z3, &film(&a.icon, step_of)),
+            }
             top = sy as i32;
         }
         let hit = match c.place.as_str() {
-            "left" => (ix, iy, (side as i32 + 8).max(42), wide_one),
-            "right" => (x + 43 - (side as i32 + 8).max(42), iy, (side as i32 + 8).max(42), wide_one),
-            _ => (ix, top.min(iy), wide_one, y + 44 - top.min(iy)),
+            "left" => (ix, iy, (side as i32 + 8).max(high - 2), wide_one),
+            "right" => (x + high - 1 - (side as i32 + 8).max(high - 2), iy, (side as i32 + 8).max(high - 2), wide_one),
+            _ => (ix, top.min(iy), wide_one, y + high - top.min(iy)),
         };
         p.hit(hit, Act::Dock(i));
+        if let Some(n) = d.badge(&a.icon) {
+            let t = if n > 99 { "99".to_string() } else { n.to_string() };
+            let w = p.c.wide(&t) + 5;
+            let (bx, by) = (hit.0 + hit.2 - w, hit.1);
+            p.c.field(bx, by, w, if p.c.plain() { 8 } else { 11 }, SEL, GROUND, p.round);
+            p.c.text(bx + 3, by + !p.c.plain() as i32 * 2, &t, GROUND);
+        }
         let menu = matches!(d.mode, Mode::Icon { .. });
         if !menu && (on || (c.labels && d.over == Some(Act::Dock(i)))) {
             let t = p.say(&a.name);
             let w = wide(&t) + 9;
-            let grown = (34. * (z - 1.)) as i32;
+            let grown = (34. * small * (z - 1.)) as i32;
+            // something new waits there
             names.push((
                 t,
                 match c.place.as_str() {
-                    "left" => (x + 50 + grown, iy + cell_h / 2 - 7, w, 13),
+                    "left" => (x + high + 6 + grown, iy + cell_h / 2 - 7, w, 13),
                     "right" => (x - w - 6 - grown, iy + cell_h / 2 - 7, w, 13),
                     _ => (ix + cell_w / 2 - w / 2, y - 17 - (grown - 2).max(0), w, 13),
                 },
@@ -1679,12 +2299,12 @@ fn menu_rows(p: &mut Pen, r: R, rows: &[crate::desk::Item], at: usize) {
     let step = if p.c.plain() { 8 } else { 13 };
     p.float(r);
     p.hit(r, Act::Nothing);
+    if at < rows.len() {
+        p.chosen((r.0 + 3, y + 3 + at as i32 * step, w - 6, step));
+    }
     for (i, it) in rows.iter().enumerate() {
         let ry = y + 3 + i as i32 * step;
         let on = i == at;
-        if on {
-            p.chosen((r.0 + 3, ry, w - 6, step));
-        }
         let (n, l) = (p.say(&it.name), p.say(&it.line));
         p.c.text(r.0 + 10, ry + (step - 7) / 2, &n, if on { GROUND } else { TOP });
         let quiet = if p.paper { QUIET } else { TEXT };
@@ -1727,12 +2347,12 @@ fn search(p: &mut Pen, text: &str, at: usize) -> R {
     );
     p.c.rect(x + 1, y + 29, w - 2, 1, if p.paper { TOP } else { QUIET });
     let list = w - 92;
+    if at < all.len() {
+        p.chosen((x + 5, y + 32 + at as i32 * step, list, step - !plain as i32));
+    }
     for (i, it) in all.iter().enumerate() {
         let ry = y + 32 + i as i32 * step;
         let on = i == at;
-        if on {
-            p.chosen((x + 5, ry, list, step - !plain as i32));
-        }
         let room = (list / 6 - 3) as usize;
         let cut = |t: &str| t.chars().take(room).collect::<String>();
         p.c.text(
@@ -1757,7 +2377,7 @@ fn search(p: &mut Pen, text: &str, at: usize) -> R {
     }
     p.c.rect(x + list + 10, y + 36, 1, h - 42, QUIET);
     if let Some(it) = all.get(at) {
-        p.c.icon(x + w - 72, y + 42, &film(&it.icon, p.film(&Act::Found(at))), 2, p.paper);
+        p.icon(x + w - 72, y + 42, &it.icon, p.film(&Act::Found(at)), 2);
     }
     r
 }
@@ -1891,13 +2511,37 @@ fn settings_page(
     };
     // the tabs
     let mut tx = x + 5;
+    // where all do not fit, the letters move closer to the chosen one
+    let wides: Vec<i32> = settings::TABS.iter().map(|t| wide(&p.say(t)) + 12).collect();
+    let over_all = wides.iter().sum::<i32>() + 8 - w;
+    if over_all > 0 {
+        let upto: i32 = wides[..tab].iter().sum();
+        tx -= (upto - (w - wides[tab]) / 2).clamp(0, over_all);
+    }
+    tx = p.glide((id, "tabs"), tx as f32, 160.).round() as i32;
+    if !plain {
+        let at = tx + wides[..tab].iter().sum::<i32>();
+        let (a, ww) = (p.glide((id, "tab"), at as f32, 160.).round() as i32, p.glide((id, "tab wide"), (wides[tab] - 3) as f32, 160.).round() as i32);
+        let (a, b) = (a.max(x + 2), (a + ww).min(x + w - 2));
+        p.c.field(a, y + 3, (b - a).max(2), 13, SEL, SEL, p.round);
+    }
     for (i, t) in settings::TABS.iter().enumerate() {
         let t = p.say(t);
         let ww = wide(&t) + 9;
         let on = i == tab;
+        if tx < x + 2 || tx + ww > x + w - 2 {
+            // it looks out at the edge, and can be taken there
+            let (a, b) = (tx.max(x + 2), (tx + ww).min(x + w - 2));
+            if b - a > 6 && !plain {
+                p.c.field(a, y + 3, b - a, 13, LIFT, LIFT, p.round);
+                p.hit((a, y, b - a, 19), Act::Tab(id, i));
+            }
+            tx += ww + 3;
+            continue;
+        }
         if plain {
             p.c.rect(tx, y, ww, 8, if on { SEL } else { LIFT });
-        } else {
+        } else if !on {
             p.c.field(
                 tx,
                 y + 3,
@@ -1939,6 +2583,10 @@ fn settings_page(
     );
     let since = d.wins.iter().find(|w| w.id == id).map_or(d.begun, |w| w.since);
     let x0 = x;
+    if !plain && row >= first && p.part(since, 200., (row - first) as f32 * 26.) > 0. {
+        let (fill, edge) = if p.paper { (GROUND, TOP) } else if front { (DEEP, TEXT) } else { (LIFT, QUIET) };
+        p.slab((id, tab, "row"), (x + 4, y0 + (row - first) as i32 * step, list, step - 1), fill, edge);
+    }
     for (k, (i, r)) in rows.iter().enumerate().skip(first).take(fit).enumerate() {
         let ry = y0 + k as i32 * step;
         // the rows of a page come one after the other
@@ -1952,18 +2600,6 @@ fn settings_page(
         if on {
             if plain {
                 p.c.rect(x + 4, ry, list, 16, if p.paper { LIFT } else { DEEP });
-            } else if p.paper {
-                p.c.field(x + 4, ry, list, step - 1, GROUND, TOP, p.round);
-            } else {
-                p.c.field(
-                    x + 4,
-                    ry,
-                    list,
-                    step - 1,
-                    if front { DEEP } else { LIFT },
-                    if front { TEXT } else { QUIET },
-                    p.round,
-                );
             }
         } else if p.at(&Act::Row(id, i)) && !plain {
             p.c.field(x + 4, ry, list, step - 1, if p.paper { MIST } else { LIFT }, if p.paper { MIST } else { LIFT }, p.round);
@@ -1999,10 +2635,42 @@ fn settings_page(
         p.c.text(
             x + 14,
             ry + if plain { 9 } else { 12 },
-            &r.line.chars().take(room).collect::<String>(),
+            &if r.line.chars().count() > room { format!("{}..", r.line.chars().take(room.saturating_sub(2)).collect::<String>().trim_end()) } else { r.line.clone() },
             quiet,
         );
+        let new = p.news((id, &r.path), &v, 220.);
         match r.kind {
+            // what is on or off has a switch
+            Kind::Choice(ref c) if !plain && c.len() == 2 && c[0].0.as_bool() == Some(true) => {
+                let on_now = d.store.get(&r.path).and_then(|v| v.as_bool()) == Some(true);
+                let t = p.glide((id, &r.path, "switch"), on_now as i32 as f32, 170.);
+                let (sx, sy) = (vx + vw - 32, ry + 4);
+                let (fill, edge) = if t > 0.5 { (SEL, SEL) } else { (if p.paper { LIFT } else { GROUND }, if p.paper { TOP } else { QUIET }) };
+                p.c.field(sx, sy, 28, 14, fill, edge, p.round);
+                // the knob gets wide while it moves
+                let fat = ((t * std::f32::consts::PI).sin() * 5.) as i32;
+                p.c.field(sx + 2 + (t * 14.).round() as i32 - fat / 2, sy + 2, 10 + fat, 10, if t > 0.5 { GROUND } else { p.ink() }, if t > 0.5 { GROUND } else { p.ink() }, p.round);
+                p.c.right(sx - 6, ry + 7, &v, if on { TOP } else { quiet });
+                if on_now && new < 1. {
+                    p.burst(sx + 21, sy + 6, new);
+                }
+                p.hit((sx - 30, ry, 62, step), Act::Step(id, i, 1));
+            }
+            // what goes from little to much can be pulled
+            Kind::Choice(ref c) if !plain && c.len() >= 8 && c.iter().all(|c| c.0.is_integer()) => {
+                let at = c.iter().position(|c| Some(&c.0) == d.store.get(&r.path)).unwrap_or(0);
+                let to = at as f32 / (c.len() - 1) as f32;
+                let (sx, sw) = (vx + 2, vw - 34);
+                let t = p.glide((id, &r.path, "slide"), to * sw as f32, 110.).round() as i32;
+                let act = Act::Pull(id, i, sx, sw);
+                let over = p.at(&act);
+                let (fill, edge) = (if p.paper { TOP } else { SEL }, if over || on { TOP } else if p.paper { TOP } else { QUIET });
+                p.c.field(sx - 2, ry + 7, sw + 4, 8, if p.paper { GROUND } else { LIFT }, edge, p.round);
+                p.c.rect(sx, ry + 9, t, 4, fill);
+                p.c.field(sx + (t - 4).clamp(-2, sw - 6), ry + 5, 9, 12, TOP, if p.paper { GROUND } else { TOP }, p.round);
+                p.c.right(vx + vw - 3, ry + 8, &v, TOP);
+                p.hit((sx - 4, ry, sw + 9, step), act);
+            }
             Kind::Choice(_) => {
                 let (cap, l) = if p.paper {
                     (TOP, GROUND)
@@ -2013,7 +2681,8 @@ fn settings_page(
                 };
                 p.c.arrow(vx, ry + 5, false, cap, l);
                 p.c.arrow(vx + vw - 13, ry + 5, true, cap, l);
-                p.c.middle(vx + 11, ry + if plain { 3 } else { 7 }, vw - 24, &v, TOP);
+                // the new word drops into its place
+                p.c.middle(vx + 11, ry + if plain { 3 } else { 7 - ((1. - over(new)) * 6.) as i32 }, vw - 24, &v, TOP);
                 p.hit((vx - 5, ry, 24, step), Act::Step(id, i, -1));
                 p.hit((vx + 19, ry, vw - 12, step), Act::Step(id, i, 1));
             }
@@ -2045,9 +2714,11 @@ fn settings_page(
         p.c.rect(x + list + 5, y0 + a, 3, b, QUIET);
     }
     if side > 0 {
-        preview(p, (x + w - side + 6, y0 + 4, side - 12, 60));
+        let at = (x + w - side + 6, y0 + 4, side - 12, 60);
+        if tab == 8 && !plain { speaker(p, at) } else { preview(p, at) }
         let t = match tab {
             0 => small(if p.paper { "paper" } else { "night" }),
+            8 => "Try it".into(),
             _ => settings::TABS[tab].to_string(),
         };
         p.c.middle(
@@ -2066,6 +2737,124 @@ fn settings_page(
     p.c.text(x + 8, y + h - 9, hint, if p.paper { QUIET } else { TEXT });
 }
 
+/// A bell that swings from its top, in pixels: `a` is how far, `k` how large.
+fn bell(p: &mut Pen, (x, y): (i32, i32), a: f32, k: f32, ink: u8, lit: u8) {
+    let n = (16. * k) as i32;
+    let (s, c) = a.sin_cos();
+    for j in 0..n * 2 {
+        for i in -n..n {
+            // back into the bell as it hangs straight
+            let (u, v) = ((i as f32 * c + j as f32 * s) / k, (-i as f32 * s + j as f32 * c) / k);
+            let wide = if v < 3. { 2. } else if v < 7. { 3.5 + (v - 3.) * 0.9 } else if v < 18. { 7.4 + ((v - 7.) / 11.).powi(3) * 3.2 } else { 12.5 };
+            let clap = (u + a * 7.).hypot(v - 23.) < 2.9;
+            if (0. ..21.).contains(&v) && u.abs() <= wide {
+                p.c.dot(x + i, y + j, if v >= 18. || u < -wide + 3. && v > 4. { lit } else { ink });
+            } else if clap && v >= 21. {
+                p.c.dot(x + i, y + j, lit);
+            }
+        }
+    }
+}
+/// A reminder rings: its card hangs in the middle above, with two answers.
+fn ringing(p: &mut Pen, t: &str, since: std::time::Instant) -> R {
+    let g = p.g;
+    let (head, text) = t.split_once(": ").filter(|t| t.0 == "Reminder").unwrap_or(("Soon", t));
+    let clock = crate::machine::clock(&p.d.store.config.bar.clock);
+    let plain = p.c.plain();
+    let w = (wide(text) + 92).clamp(206, (p.c.w - 16).max(206)).min(300);
+    let h = if plain { 32 } else { 66 };
+    let (x, y) = ((p.c.w - w) / 2, 2 * g.ch / g.p + 8);
+    let (x, y) = if plain { (x / 4 * 4, y / 8 * 8) } else { (x, y) };
+    let come = p.part(since, 360., 0.);
+    let y = y - ((1. - crate::motion::over(come)) * 40.) as i32;
+    let r = (x, y, w, h);
+    p.float(r);
+    p.hit(r, Act::Ring(0));
+    let (quiet, soft, line, ink) = (p.quiet(), p.soft(), p.line(), p.ink());
+    let tx = x + if plain { 8 } else { 66 };
+    let time = clock.0.clone();
+    if !plain {
+        let s = if p.d.lively() { since.elapsed().as_secs_f32() } else { 9. };
+        // as long as it sounds it swings, and then a little less
+        let beat = s % 6.;
+        let strong = if s < 24. { (1. - beat / 4.5).max(0.) } else { 0. };
+        let (bx, by) = (x + 33, y + 15);
+        for k in 0..3 {
+            let u = beat * 1.1 - k as f32 * 0.28;
+            if (0. ..1.).contains(&u) && s < 24. {
+                let far = 14. + u * 17.;
+                for i in 0..40 {
+                    let a = i as f32 * 0.157;
+                    if (i + k) % 2 == 0 && a.sin().abs() < 0.75 {
+                        let (dx, dy) = ((bx as f32 + a.cos() * far) as i32, (by as f32 + 14. + a.sin() * far) as i32);
+                        if dx > x + 2 && dx < x + 64 && dy > y + 2 && dy < y + h - 3 {
+                            p.c.dot(dx, dy, if u < 0.5 { ink } else { line });
+                        }
+                    }
+                }
+            }
+        }
+        let a = (s * 11.).sin() * 0.5 * strong;
+        bell(p, (bx, by), a, 1.25, if p.paper { TOP } else { SEL }, if p.paper { QUIET } else { TOP });
+    }
+    p.c.text(tx, y + if plain { 1 } else { 10 }, &p.say(head), quiet);
+    p.c.right(x + w - 10, y + if plain { 1 } else { 10 }, &time, quiet);
+    let t = short(p, text, x + w - 8 - tx);
+    p.c.text(tx, y + if plain { 9 } else { 23 }, &t, TOP);
+    let (mut bx, by) = (tx, y + if plain { 17 } else { 41 });
+    for (k, name) in [(1u8, "Done"), (2, "In 10 minutes")] {
+        let bw = wide(name) + 14;
+        let act = Act::Ring(k);
+        let over = p.at(&act);
+        let down = (p.pressed(&act) * 2.) as i32;
+        if !plain {
+            let fill = if k == 1 { SEL } else { soft };
+            p.c.field(bx, by + down, bw, 16 - down, fill, if over { TOP } else if k == 1 { SEL } else { line }, p.round);
+        }
+        p.c.text(bx + 7, by + down + if plain { 0 } else { 5 }, name, if k == 1 && !plain { GROUND } else if over { TOP } else { ink });
+        p.hit((bx, by, bw, 17), act);
+        bx += bw + 6;
+    }
+    r
+}
+/// A speaker that shows how loud it is, and what sounds just now; a click lets it sing.
+fn speaker(p: &mut Pen, (x, y, w, h): R) {
+    let s = &p.d.store.config.sound;
+    let (quiet, line, ink) = (p.quiet(), p.line(), p.ink());
+    let back = if p.paper { MIST } else { LIFT };
+    p.c.field(x, y, w, h, back, if p.at(&Act::Speaker) { TOP } else { line }, p.round);
+    let push = p.pressed(&Act::Speaker);
+    let loud = s.volume as f32 / 100.;
+    let (bx, by, bw, bh) = (x + 9, y + 7, 28, h - 14);
+    p.c.field(bx, by, bw, bh, if p.paper { TOP } else { DEEP }, ink, p.round);
+    let n = crate::sound::bars(8);
+    let beat = n[..3].iter().sum::<f32>() / 48. + push;
+    for (cy, k) in [(by + 11, 4.), (by + bh - 15, 9.)] {
+        let k = k + (beat * 2.).min(2.);
+        let m = k as i32 + 1;
+        for j in -m..=m {
+            for i in -m..=m {
+                let d = (i as f32).hypot(j as f32);
+                if d <= k {
+                    p.c.dot(bx + bw / 2 + i, cy + j, if d < k * 0.35 { TOP } else if d > k - 1.4 { if p.paper { LIFT } else { SEL } } else { GROUND });
+                }
+            }
+        }
+    }
+    // as many waves as it is loud
+    let (cx, cy) = (bx + bw + 1, y + h / 2);
+    for k in 0..4 {
+        let on = loud > k as f32 * 0.25;
+        let far = 7. + k as f32 * 7. + (beat * 2.).min(3.);
+        for i in -11..=11 {
+            let a = i as f32 * 0.066;
+            let (dx, dy) = ((a.cos() * far) as i32, (a.sin() * far) as i32);
+            p.c.rect(cx + dx, cy + dy, 2, 1, if on { if p.paper { TOP } else { SEL } } else if p.paper { LIFT } else { line });
+        }
+    }
+    let _ = quiet;
+    p.hit((x, y, w, h), Act::Speaker);
+}
 /// The desktop in small, with everything as it is set now.
 fn preview(p: &mut Pen, (x, y, w, h): R) {
     let c = &p.d.store.config;
