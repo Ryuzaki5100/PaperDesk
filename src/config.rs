@@ -73,8 +73,6 @@ pub struct Windows {
     pub zoom: bool,
     /// icons show under the hand what they do
     pub icons: bool,
-    /// of the icons: large, as the desktop's own, or fine
-    pub pixels: String,
     pub focus: String,
     pub opens: String,
     /// one thing in the middle, all others small at the side
@@ -352,7 +350,6 @@ impl Default for Config {
                 snap: true,
                 zoom: true,
                 icons: true,
-                pixels: "large".into(),
                 focus: "click".into(),
                 opens: "center".into(),
                 stage: false,

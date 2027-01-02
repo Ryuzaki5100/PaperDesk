@@ -530,6 +530,62 @@ impl Pen<'_> {
     }
 }
 
+/// Draws what is in a window with pixels of its own size, `q` of the terminal's for each: larger or smaller than all else,
+/// and as sharp. It is laid on a sheet of its own, which is then a picture here.
+fn scaled(p: &mut Pen, q: i32, r: R, glass: bool, f: impl FnOnce(&mut Pen, R)) {
+    let g = p.g;
+    if q == g.p || p.c.plain() || r.2 <= 0 || r.3 <= 0 {
+        return f(p, r);
+    }
+    let (w, h) = (g.cols * g.cw / q, g.rows * g.ch / q);
+    let (x0, y0) = ((r.0 * g.p + q - 1).div_euclid(q), (r.1 * g.p + q - 1).div_euclid(q));
+    let inner = (x0, y0, ((r.0 + r.2) * g.p).div_euclid(q) - x0, ((r.1 + r.3) * g.p).div_euclid(q) - y0);
+    let mut c = Canvas::new(w, h, None);
+    c.still = p.c.still;
+    c.a.fill(GROUND);
+    if glass {
+        c.solid = vec![false; c.a.len()];
+    }
+    let (c, hits) = (std::mem::replace(&mut p.c, c), std::mem::take(&mut p.hits));
+    p.g.p = q;
+    f(p, inner);
+    p.g = g;
+    let (sheet, new) = (std::mem::replace(&mut p.c, c), std::mem::replace(&mut p.hits, hits));
+    // what can be clicked lies in our own pixels again
+    p.hits.extend(new.into_iter().map(|h| {
+        let (a, b) = ((h.r.0 * q).div_euclid(g.p), (h.r.1 * q).div_euclid(g.p));
+        let (c, d) = (((h.r.0 + h.r.2) * q + g.p - 1).div_euclid(g.p), ((h.r.1 + h.r.3) * q + g.p - 1).div_euclid(g.p));
+        Hit { r: (a, b, c - a, d - b), ..h }
+    }));
+    // a window on its way may stand out over the edge
+    let (x, y) = (r.0.max(0), r.1.max(0));
+    let r = (x, y, (r.0 + r.2).min(w * q / g.p).min(p.c.w) - x, (r.1 + r.3).min(h * q / g.p).min(p.c.h) - y);
+    if p.c.still || r.2 <= 0 || r.3 <= 0 {
+        return;
+    }
+    let show = (r.2 * g.p, r.3 * g.p);
+    let coats = p.under.as_ref().filter(|_| glass).map(|s| (s.r, [GROUND, LIFT, TERM].map(|l| coat(s, l, p))));
+    let mut v = Vec::with_capacity((show.0 * show.1 * 3) as usize);
+    for j in 0..show.1 {
+        let (dy, from) = (r.1 * g.p + j, v.len());
+        sheet.row_into(&mut v, r.0 * g.p, dy, show.0, q, &p.d.pal);
+        let Some((u, coats)) = &coats else { continue };
+        let row = (dy / q * sheet.w) as usize;
+        for i in 0..show.0 {
+            let dx = r.0 * g.p + i;
+            let at = row + (dx / q) as usize;
+            let k = match sheet.a[at] { GROUND => 0, LIFT => 1, TERM => 2, _ => continue };
+            if !sheet.solid[at] {
+                if let Some(c) = coats[k].get(((dy / g.p - u.1) * u.2 + dx / g.p - u.0) as usize) {
+                    let to = from + i as usize * 3;
+                    v[to..to + 3].copy_from_slice(c);
+                }
+            }
+        }
+    }
+    p.c.photo(r, &Photo { w: show.0, h: show.1, rgb: std::sync::Arc::new(v), ..Default::default() }, show);
+}
+
 /// A window by itself, as it is now, and where it stands.
 pub fn snap(d: &Desk, i: usize) -> (Sheet, R) {
     let (s, r, _) = alone(d, i, d.front() == Some(i));
@@ -553,7 +609,7 @@ fn thick(clear: i64, coat: f32) -> f32 {
 fn pen(c: Canvas, d: &Desk, glass: u8) -> Pen<'_> {
     let (g, look) = (d.geo, d.store.config.look());
     let today = crate::days::now().0;
-    let paints = (look.icons != "lines" && !c.plain()).then(|| crate::icons::Paints::new(&d.pal, &d.colors, look.icons == "color", d.store.config.windows.pixels != "fine", (crate::days::civil(today).2, crate::days::weekday(today))));
+    let paints = (look.icons != "lines" && !c.plain()).then(|| crate::icons::Paints::new(&d.pal, &d.colors, look.icons == "color", (crate::days::civil(today).2, crate::days::weekday(today))));
     Pen {
         paints,
         c,
@@ -909,7 +965,7 @@ fn free_pages(d: &Desk, c: &Canvas) -> Vec<(u64, usize)> {
 }
 /// One window and nothing else.
 fn focus(p: &mut Pen, w: &Win) -> Option<Cursor> {
-    let r = (0, 0, p.c.w, p.c.h);
+    let (g, r) = (p.g, (0, 0, p.c.w, p.c.h));
     p.c.rect(
         0,
         0,
@@ -929,21 +985,15 @@ fn focus(p: &mut Pen, w: &Win) -> Option<Cursor> {
         }
         Inside::Shell(t) => return t.draw(&mut p.buf, 0, 0, p.g.cols, p.g.rows, &p.d.colors),
         Inside::Settings { tab, row, catching } => {
-            let ww = r.2.min(340);
-            settings_page(
-                p,
-                w.id,
-                ((r.2 - ww) / 2, 6, ww, r.3 - 12),
-                *tab,
-                *row,
-                *catching,
-                true,
-            )
+            scaled(p, w.p(&g), r, false, |p, r| {
+                let ww = r.2.min(340);
+                settings_page(p, w.id, ((r.2 - ww) / 2, 6, ww, r.3 - 12), *tab, *row, *catching, true)
+            })
         }
         Inside::Web(t) => web(p, w, t, true),
-        Inside::Files(f) => folder(p, w.id, f, (0, 0, r.2, r.3), true),
-        Inside::App(a) => a.draw(p, w.id, r, true),
-        Inside::Machine => machine(p, w, (r.2 / 5, r.3 / 8, r.2 * 3 / 5, r.3 * 3 / 4)),
+        Inside::Files(f) => scaled(p, w.p(&g), (0, 0, r.2, r.3), false, |p, r| folder(p, w.id, f, r, true)),
+        Inside::App(a) => scaled(p, w.p(&g), r, false, |p, r| a.draw(p, w.id, r, true)),
+        Inside::Machine => scaled(p, w.p(&g), r, false, |p, r| machine(p, w, (r.2 / 5, r.3 / 8, r.2 * 3 / 5, r.3 * 3 / 4))),
     }
     None
 }
@@ -1509,19 +1559,11 @@ fn window_in(p: &mut Pen, w: &Win, front: bool) -> Option<Cursor> {
             }
             return k.filter(|_| front);
         }
-        Inside::Settings { tab, row, catching } => settings_page(
-            p,
-            w.id,
-            (x + 2, y + bar + 2, ww - 4, h - bar - 4),
-            *tab,
-            *row,
-            *catching,
-            front,
-        ),
+        Inside::Settings { tab, row, catching } => scaled(p, w.p(&g), (x + 2, y + bar + 2, ww - 4, h - bar - 4), glass, |p, r| settings_page(p, w.id, r, *tab, *row, *catching, front)),
         Inside::Web(t) => web(p, w, t, false),
-        Inside::Files(f) => folder(p, w.id, f, (x + 1, y + bar + 1, ww - 2, h - bar - 6), front),
-        Inside::App(a) => a.draw(p, w.id, (x + 1, y + bar + 1, ww - 2, h - bar - 6), front),
-        Inside::Machine => machine(p, w, (x + 9, y + bar + 8, ww - 18, h - bar - 14)),
+        Inside::Files(f) => scaled(p, w.p(&g), (x + 1, y + bar + 1, ww - 2, h - bar - 6), glass, |p, r| folder(p, w.id, f, r, front)),
+        Inside::App(a) => scaled(p, w.p(&g), (x + 1, y + bar + 1, ww - 2, h - bar - 6), glass, |p, r| a.draw(p, w.id, r, front)),
+        Inside::Machine => scaled(p, w.p(&g), (x + 9, y + bar + 8, ww - 18, h - bar - 14), glass, |p, r| machine(p, w, r)),
     }
     None
 }

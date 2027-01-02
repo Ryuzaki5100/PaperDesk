@@ -1,5 +1,5 @@
-//! The apps' icons, twice as fine as everything else: rounded tiles in the theme's own colours, each with a small film of
-//! what the thing does. Where only characters can be shown, and for what has no picture here, canvas.rs has simpler ones.
+//! The apps' icons, twice as fine as everything else: a small cast of characters. Each is one flat, bold shape in one of
+//! the theme's colours, with a face and next to nothing else, and a small film of what it does. Where only characters can be shown, and for what has no picture here, canvas.rs has simpler ones.
 
 use crate::{canvas::bayer, colors, theme::*};
 use std::{sync::Arc, cell::RefCell, collections::HashMap, f32::consts::TAU, rc::Rc};
@@ -24,12 +24,10 @@ pub struct Paints {
     pub today: (i64, i64),
     /// on a light ground what is white needs a line round it
     pub edge: bool,
-    /// in large pixels, as the icons of old
-    pub big: bool,
 }
 impl Paints {
     /// The theme's own colours, a little fuller, as so small a thing needs it; or all out of its one hue.
-    pub fn new(pal: &Palette, s: &Shell, real: bool, big: bool, today: (i64, i64)) -> Paints {
+    pub fn new(pal: &Palette, s: &Shell, real: bool, today: (i64, i64)) -> Paints {
         let full = |c: Rgb| {
             let [h, s, v] = colors::hsv(c);
             colors::rgb([h, (s * 1.45).min(0.86), v.clamp(0.62, 0.95)])
@@ -40,17 +38,22 @@ impl Paints {
         let (low, high) = if dark { (c(GROUND), c(TOP)) } else { (c(TOP), c(GROUND)) };
         let p = Paints {
             red: full(a[1]), orange: full(mix(a[1], a[3], 0.5)), yellow: full(a[3]), green: full(a[2]), cyan: full(a[6]), blue: full(a[4]), violet: full(a[5]),
-            white: mix(high, [255; 3], 0.5), gray: mix(low, high, 0.5), black: mix(low, [0; 3], 0.35), today, edge: !dark, big,
+            white: mix(high, [255; 3], 0.5), gray: mix(low, high, 0.5), black: mix(low, [0; 3], 0.35), today, edge: !dark,
         };
         if real {
             return p;
         }
-        // where what is chosen is as dark as the ink, a grey between takes its place
-        let main = if (light(c(SEL)) - light(low)).abs() < 0.25 { mix(low, high, 0.52) } else { c(SEL) };
+        // where what is chosen is as dark as the ink, it is made lighter, but stays of its colour
+        let mut main = c(SEL);
+        for _ in 0..12 {
+            if (light(main) - light(low)).abs() < 0.3 {
+                main = mix(main, high, 0.09);
+            }
+        }
         let one = |t: f32| if t < 0.5 { mix(low, main, t * 2.) } else { mix(main, high, t * 2. - 1.) };
         Paints {
             red: one(0.42), orange: one(0.55), yellow: one(0.74), green: one(0.5), cyan: one(0.62), blue: one(0.46), violet: one(0.38),
-            white: mix(high, main, if dark { 0.22 } else { 0. }), gray: one(0.3), black: mix(low, main, 0.14), today, edge: !dark, big,
+            white: mix(high, main, if dark { 0.22 } else { 0. }), gray: one(0.3), black: mix(low, main, 0.14), today, edge: !dark,
         }
     }
 }
@@ -62,10 +65,20 @@ pub struct Art {
     pub on: Vec<bool>,
     pub fine: Arc<Vec<u8>>,
     pub half: Arc<Vec<u8>>,
-    /// the shades of the ground: whatever lies on it goes first
-    low: Vec<Rgb>,
 }
 type P = (f32, f32);
+#[derive(Clone, Copy, PartialEq)]
+enum Mood {
+    Open,
+    Shut,
+    Happy,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Mouth {
+    None,
+    Smile,
+    Oh,
+}
 impl Art {
     fn outline(&mut self, c: Rgb) {
         let old = self.v.clone();
@@ -74,44 +87,6 @@ impl Art {
             let (x, y) = (k % N, k / N);
             if on(x, y) && [(1, 0), (-1, 0), (0, 1), (0, -1), (2, 0), (0, 2), (-2, 0), (0, -2)].iter().any(|d| !on(x + d.0, y + d.1)) {
                 self.v[k as usize] = Some(c);
-            }
-        }
-    }
-    /// Drawn in large pixels, as large as the desktop's own: what most of the four points are, a dark line round the whole,
-    /// light falling on it from above. As the icons of old were.
-    fn chunky(&mut self) {
-        let m = N / 2;
-        let mut often: HashMap<Rgb, i32> = HashMap::new();
-        self.v.iter().flatten().for_each(|c| *often.entry(*c).or_default() += 1);
-        self.low.iter().for_each(|c| _ = often.insert(*c, i32::MAX));
-        let cell = |v: &[Option<Rgb>], i: i32, j: i32| -> Option<Rgb> {
-            let four = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(a, b)| v[((j * 2 + b) * N + i * 2 + a) as usize]);
-            if four.iter().flatten().count() < 2 {
-                return None;
-            }
-            let many = |c: &Rgb| four.iter().flatten().filter(|o| *o == c).count();
-            // of what fills half of it the rarest in the picture, so that thin lines stay
-            let of = |c: &Rgb| often.get(c).copied().unwrap_or(0);
-            four.iter().flatten().filter(|c| many(c) > 1).min_by_key(|c| of(c)).or(four.iter().flatten().min_by_key(|c| of(c))).copied()
-        };
-        let c: Vec<Option<Rgb>> = (0..m * m).map(|k| cell(&self.v, k % m, k / m)).collect();
-        let at = |i: i32, j: i32| if i < 0 || j < 0 || i >= m || j >= m { None } else { c[(j * m + i) as usize] };
-        for k in 0..m * m {
-            let (i, j) = (k % m, k / m);
-            let new = at(i, j).map(|c| {
-                let bare = |a: i32, b: i32| at(i + a, j + b).is_none();
-                if bare(-1, 0) || bare(1, 0) || bare(0, -1) || bare(0, 1) {
-                    mix(c, [0; 3], 0.74)
-                } else if bare(0, -2) || bare(-2, 0) {
-                    mix(c, [255; 3], 0.34)
-                } else if bare(0, 2) || bare(2, 0) {
-                    mix(c, [0; 3], 0.26)
-                } else {
-                    c
-                }
-            });
-            for (a, b) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                self.v[((j * 2 + b) * N + i * 2 + a) as usize] = new;
             }
         }
     }
@@ -168,33 +143,43 @@ impl Art {
     fn line(&mut self, a: P, b: P, wide: f32, c: Rgb) {
         self.each(|i, j| (away(a, b, (i, j)) <= wide / 2.).then_some(c));
     }
-    /// Outlines, each inside another one cutting a hole into it.
-    fn shape(&mut self, parts: &[Vec<P>], c: impl Fn(f32, f32) -> Rgb) {
-        const K: i32 = 6;
-        let mut on = vec![0u8; (N * N) as usize];
-        for j in 0..N * K {
-            let y = (j as f32 + 0.5) / K as f32;
-            let mut at: Vec<f32> = vec![];
-            for p in parts {
-                for k in 0..p.len() {
-                    let (a, b) = (p[k], p[(k + 1) % p.len()]);
-                    if (a.1 > y) != (b.1 > y) {
-                        at.push(a.0 + (b.0 - a.0) * (y - a.1) / (b.1 - a.1));
-                    }
-                }
-            }
-            at.sort_by(f32::total_cmp);
-            for s in at.chunks_exact(2) {
-                let (a, b) = ((s[0] * K as f32).round() as i32, (s[1] * K as f32).round() as i32);
-                for i in a.max(0)..b.min(N * K) {
-                    on[(j / K * N + i / K) as usize] += 1;
-                }
+    /// The lower half of a ring, with round ends: a smile.
+    fn arc(&mut self, at: P, r: f32, wide: f32, c: Rgb) {
+        self.bow(at, r, wide, 1., c);
+    }
+    fn bow(&mut self, at: P, r: f32, wide: f32, way: f32, c: Rgb) {
+        let p = |k: i32| {
+            let a = TAU * (0.07 + 0.36 * k as f32 / 10.);
+            (at.0 + a.cos() * r, at.1 + a.sin() * r * way)
+        };
+        (0..10).for_each(|k| self.line(p(k), p(k + 1), wide, c));
+    }
+    /// Two eyes, so far from the middle between them, and a mouth below: as large as they stand apart.
+    fn face(&mut self, at: P, apart: f32, mood: Mood, mouth: Mouth, c: Rgb) {
+        let k = apart / 8.;
+        for x in [at.0 - apart, at.0 + apart] {
+            match mood {
+                Mood::Open => self.each(|i, j| (((i - x) / (3.1 * k.max(0.8))).powi(2) + ((j - at.1) / (4.6 * k.max(0.75))).powi(2) <= 1.).then_some(c)),
+                Mood::Shut => self.rr(x - 3.6 * k, at.1 - 0.5, 7.2 * k, 2.8, 1.4, c),
+                Mood::Happy => self.bow((x, at.1 + 2. * k), 3.8 * k.max(0.7), 2.8, -1., c),
             }
         }
-        // dots that are there or not: no soft edges
-        for (k, _) in on.into_iter().enumerate().filter(|o| o.1 as i32 * 2 >= K * K) {
-            self.v[k] = Some(c((k as i32 % N) as f32, (k as i32 / N) as f32));
+        match mouth {
+            Mouth::Smile => self.arc((at.0, at.1 + 6.2 * k), 4.4 * k.max(0.8), 2.8, c),
+            Mouth::Oh => self.each(|i, j| (((i - at.0) / (3.2 * k)).powi(2) + ((j - at.1 - 10. * k) / (4. * k)).powi(2) <= 1.).then_some(c)),
+            Mouth::None => {}
         }
+    }
+    /// Wider or narrower, higher or lower, standing where it stands.
+    fn soft(&mut self, kx: f32, ky: f32) {
+        let old = std::mem::take(&mut self.v);
+        self.v = (0..N * N)
+            .map(|k| {
+                let (x, y) = (((k % N) as f32 + 0.5 - 32.) / kx + 32., 59. - (59. - (k / N) as f32 - 0.5) / ky);
+                let (x, y) = (x.floor() as i32, y.floor() as i32);
+                if x < 0 || y < 0 || x >= N || y >= N { None } else { old[(y * N + x) as usize] }
+            })
+            .collect();
     }
     fn poly(&mut self, p: &[P], c: Rgb) {
         self.each(|x, y| {
@@ -211,7 +196,6 @@ impl Art {
     /// The tile everything lies on: lighter above, in steps as our pixels make them, with a lit edge.
     fn tile(&mut self, top: Rgb, low: Rgb) {
         let r = (2., 2., 60., 60.);
-        self.low.extend((0..=3).map(|t| mix(top, low, t as f32 / 3.)));
         self.each(|x, y| {
             if !round(r, 14., x, y) {
                 return None;
@@ -260,18 +244,264 @@ pub fn paint(name: &str, step: Option<i32>, p: &Paints) -> Option<Art> {
     let lit = |c: Rgb, by: f32| mix(c, [255; 3], by);
     let (ink, soft) = (mix(p.black, p.gray, 0.15), mix(p.white, p.gray, 0.45));
     let blink = step.is_some() && matches!(n % 14, 3 | 4);
+    // the darkest of them, where the ground is not dark itself
+    let night = if p.edge { mix(p.black, p.gray, 0.16) } else { mix(p.white, p.gray, 0.3) };
+    // what can be seen on this colour
+    let on = |c: Rgb| if light(c) > 0.5 { mix(p.black, c, 0.08) } else { mix(p.white, c, 0.04) };
     match name {
         "files" => {
-            g.tile(lit(p.blue, 0.25), dim(p.blue, 0.12));
-            // a folder that looks about
-            let look = of(&[0, -1, -2, -2, -1, 0, 1, 2, 2, 1, 0, 0]);
-            g.rr(11., 15., 22., 12., 4., dim(p.white, 0.14));
-            g.rr(11., 19., 42., 31., 5., p.white);
-            g.r(11., 24., 42., 2., dim(p.white, 0.12));
-            for x in [24., 40.] {
-                if blink { g.r(x - 2. + look, 34., 5., 2., ink) } else { g.rr(x - 1.5 + look, 30., 4., 8., 2., ink) }
+            // a folder: a sheet looks out of it
+            let up = of(&[3, 4, 6, 9, 11, 11, 11, 9, 6, 4, 3, 3]);
+            g.rr(20., 14. - up, 25., 30., 4., dim(p.cyan, 0.12));
+            g.r(25., 19. - up, 14., 2.5, dim(p.cyan, 0.4));
+            g.r(25., 24. - up, 9., 2.5, dim(p.cyan, 0.4));
+            g.rr(5., 14., 24., 20., 6., p.blue);
+            g.rr(5., 20., 54., 38., 9., p.blue);
+            let look = of(&[0, 0, -2, -3, -3, -2, 0, 2, 3, 3, 1, 0]);
+            g.face((32. + look, 37.), 9., if blink { Mood::Shut } else { Mood::Open }, Mouth::Smile, on(p.blue));
+        }
+        "shell" => {
+            // he has a prompt for a face
+            let c = if p.edge { night } else { mix(p.gray, p.black, 0.45) };
+            g.rr(5., 9., 54., 47., 13., c);
+            let (a, w) = (on(c), of(&[14, 14, 0, 0, 14, 14, 0, 0, 5, 9, 14, 14]));
+            let x = of(&[0, 0, 0, 1, 2, 2, 1, 0, 0, 0, 0, 0]);
+            g.line((17. + x, 23.), (26. + x, 32.), 5.5, a);
+            g.line((26. + x, 32.), (17. + x, 41.), 5.5, a);
+            if w > 0. {
+                g.rr(33., 38.5, w, 5.5, 2.5, lit(p.green, 0.3));
             }
-            g.each(|x, y| (y > 40. && (4.6..=7.).contains(&(x - 32.5 - look).hypot(y - 38.5))).then_some(ink));
+        }
+        "editor" => {
+            // a pencil who dances on the line he draws
+            let far = of(&[10, 0, 3, 6, 9, 12, 15, 18, 15, 12, 11, 10]);
+            let x = far - 10.;
+            let at = |u: f32, v: f32| (20. + x + (u + v) * 0.7071, 53. + (v - u) * 0.7071);
+            let bar = |a: f32, b: f32, w: f32| [at(a, -w), at(b, -w), at(b, w), at(a, w)];
+            g.rr(8., 55., 12. + far + 8., 4., 2., p.violet);
+            g.poly(&[at(0., 0.), at(15., -9.5), at(15., 9.5)], mix(p.yellow, p.white, 0.55));
+            g.poly(&[at(0., 0.), at(6., -3.8), at(6., 3.8)], ink);
+            g.poly(&bar(14., 46., 9.5), p.yellow);
+            g.poly(&bar(46., 50., 9.5), mix(p.yellow, p.white, 0.55));
+            let (a, b) = (at(51., 0.), at(53., 0.));
+            g.poly(&bar(50., 54., 9.5), p.red);
+            g.disc(a, 9.5, p.red);
+            g.disc(b, 8.5, p.red);
+            let e = at(33., 0.);
+            g.face((e.0 + 0.5, e.1 - 2.), 5., if blink { Mood::Shut } else { Mood::Open }, Mouth::Smile, on(p.yellow));
+        }
+        "web" => {
+            // a small planet, and its moon goes round it
+            let a = t * 0.45 + 0.5;
+            let at = |a: f32| (32. + a.cos() * 29. * 0.94 + a.sin() * 8. * 0.34, 32. - a.cos() * 29. * 0.34 + a.sin() * 8. * 0.94);
+            let ring = mix(p.orange, p.white, 0.15);
+            let arc = |g: &mut Art, from: f32| (0..40).for_each(|k| {
+                let (a, b) = (from + k as f32 * TAU / 80., from + (k + 1) as f32 * TAU / 80.);
+                g.line(at(a), at(b), 3.2, ring);
+            });
+            arc(&mut g, TAU / 2.);
+            let back = a.sin() < 0.;
+            if back { g.disc(at(a), 5.2, p.red) }
+            g.disc((32., 32.), 20.5, p.cyan);
+            g.on(|x, y, c| (c == p.cyan && (x - 27.).hypot(y - 26.) > 23.5).then_some(dim(c, 0.14)));
+            g.face((31., 29.), 7.5, if blink { Mood::Shut } else { Mood::Open }, Mouth::Smile, on(p.cyan));
+            arc(&mut g, 0.);
+            if !back { g.disc(at(a), 5.2, p.red) }
+        }
+        "notes" => {
+            // a sheet with a turned corner; a line is written on its forehead
+            g.rr(9., 6., 46., 52., 8., p.yellow);
+            g.poly(&[(40., 58.5), (55.5, 43.), (56., 59.)], [0; 3]);
+            g.v.iter_mut().for_each(|c| if *c == Some([0; 3]) { *c = None });
+            g.poly(&[(40., 58.), (40., 47.), (44., 43.), (55., 43.)], dim(p.yellow, 0.24));
+            let far = of(&[28, 0, 6, 12, 18, 24, 28, 28, 28, 28, 28, 28]);
+            let l = dim(p.yellow, 0.24);
+            g.rr(18., 14., 28., 3.5, 1.7, l);
+            if far > 0. { g.rr(18., 14., far, 3.5, 1.7, on(p.yellow)) }
+            g.face((30., 32.), 8., if blink { Mood::Shut } else { Mood::Open }, Mouth::Smile, on(p.yellow));
+        }
+        "calendar" => {
+            // the day itself, with two ears
+            let hop = of(&[0, 0, -2, -4, -2, 0, 0, -2, -4, -2, 0, 0]);
+            for x in [19., 39.] {
+                g.rr(x, 4. + if x < 30. { hop / 2. } else { -hop / 2. - 2. }, 6., 14., 3., p.red);
+            }
+            g.rr(6., 10., 52., 48., 11., p.red);
+            let a = on(p.red);
+            let w = p.today.0.to_string();
+            let wide = w.len() as i32 * 24 - 4;
+            g.text(&w, 32 - wide / 2, 14 + (hop / 2.) as i32, 4, a);
+            g.arc((32., 47.), 5., 2.6, a);
+        }
+        "reminders" => {
+            // whoever has done it grins
+            let c = p.green;
+            g.disc((32., 32.), 26., c);
+            let far = of(&[10, 0, 0, 2, 5, 8, 10, 10, 10, 10, 10, 10]) / 10.;
+            let (a, b, d) = ((20., 37.), (28., 45.), (45., 28.));
+            let go = |a: P, b: P, t: f32| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+            if far > 0. { g.line(a, go(a, b, (far * 3.).min(1.)), 6., on(c)) }
+            if far > 0.34 { g.line(b, go(b, d, (far - 0.33) / 0.67), 6., on(c)) }
+            let m = if far == 1. { Mood::Happy } else { Mood::Open };
+            g.face((28., 21.), 7., m, Mouth::None, on(c));
+        }
+        "music" => {
+            // two who sing together
+            let (a, b) = (of(&[0, -3, -5, -2, 0, 1]), of(&[0, 1, 0, -3, -5, -2]));
+            let c = p.red;
+            g.r(23., 16. + a, 6., 30., c);
+            g.r(51., 12. + b, 6., 28., c);
+            g.poly(&[(23., 13. + a), (57., 6. + b), (57., 18. + b), (23., 25. + a)], c);
+            g.disc((18., 47. + a), 11.5, c);
+            g.disc((46., 42. + b), 11.5, c);
+            g.face((17., 45.5 + a), 3.8, if n % 14 == 9 { Mood::Shut } else { Mood::Open }, Mouth::None, on(c));
+            g.face((45., 40.5 + b), 3.8, if blink { Mood::Shut } else { Mood::Open }, Mouth::None, on(c));
+        }
+        "books" => {
+            // a book that shows its ribbon like a tongue
+            let c = p.orange;
+            let long = of(&[0, 1, 3, 4, 3, 1, 0, 1, 2, 1, 0, 0]);
+            let sway = of(&[0, 0, 1, 2, 1, 0, -1, -2, -1, 0, 0, 0]);
+            g.poly(&[(36., 46.), (46., 46.), (46. + sway, 59. + long), (41. + sway, 55. + long), (36. + sway, 59. + long)], p.red);
+            g.rr(10., 5., 46., 50., 7., c);
+            g.rr(10., 5., 12., 50., 6., dim(c, 0.2));
+            g.r(18., 5., 4., 50., dim(c, 0.2));
+            g.rr(14., 46., 42., 6., 3., mix(p.white, c, 0.08));
+            g.face((38.5, 23.), 7., if blink { Mood::Shut } else { Mood::Open }, Mouth::Smile, on(c));
+        }
+        "github" => {
+            // a cat of our own, whose ears listen
+            let c = night;
+            let ear = if step.is_some() && n % 9 < 2 { 3. } else { 0. };
+            g.poly(&[(8., 34.), (10. - ear, 5. + ear), (31., 18.)], c);
+            g.poly(&[(56., 34.), (54. + ear, 5. + ear), (33., 18.)], c);
+            g.each(|x, y| (((x - 32.) / 26.).abs().powf(2.4) + ((y - 36.) / 21.5).abs().powf(2.4) <= 1.).then_some(c));
+            let a = on(c);
+            for x in [21., 43.] {
+                if blink { g.rr(x - 5., 33., 10., 3., 1.5, a) } else {
+                    g.each(|i, j| (((i - x) / 5.2).powi(2) + ((j - 34.) / 6.2).powi(2) <= 1.).then_some(a));
+                    let q = of(&[0, 0, 1, 2, 2, 1, 0, -1, -2, -2, -1, 0]);
+                    g.each(|i, j| (((i - x - q) / 1.9).powi(2) + ((j - 34.) / 5.).powi(2) <= 1.).then_some(c));
+                }
+            }
+            g.poly(&[(29., 42.), (35., 42.), (32., 45.5)], p.red);
+            g.arc((29.2, 45.), 2.9, 2., a);
+            g.arc((34.8, 45.), 2.9, 2., a);
+        }
+        "spotify" => {
+            // somebody who hears nothing but the song
+            let c = p.green;
+            let nod = of(&[0, 1, 3, 1, 0, 1, 3, 1]);
+            let wave = (t * 0.8).sin();
+            g.ring((32., 31. + nod), 24., 28.5, night);
+            g.on(|_, y, c| (c == night && y > 31. + nod).then_some([0; 3]));
+            g.v.iter_mut().for_each(|c| if *c == Some([0; 3]) { *c = None });
+            g.disc((32., 35. + nod), 21.5, c);
+            for x in [3.5, 49.5] {
+                g.rr(x, 25. + nod, 11., 20., 5., night);
+            }
+            g.face((32. + wave, 33. + nod), 8., Mood::Happy, if n % 8 < 4 { Mouth::Smile } else { Mouth::Oh }, on(c));
+        }
+        "chat" => {
+            // a bubble that has something to say
+            let c = lit(p.green, 0.12);
+            g.poly(&[(12., 40.), (30., 50.), (9., 60.)], c);
+            g.rr(4., 7., 56., 44., 19., c);
+            let m = [Mouth::Smile, Mouth::Smile, Mouth::Oh, Mouth::Smile, Mouth::Oh, Mouth::Oh, Mouth::Smile, Mouth::Oh, Mouth::Smile, Mouth::Smile, Mouth::Smile, Mouth::Smile][n.rem_euclid(12) as usize];
+            g.face((32., 25.), 9., if blink { Mood::Shut } else { Mood::Open }, m, on(c));
+        }
+        "machine" => {
+            // its heart
+            let k = 1. + of(&[0, 8, 4, 0, 6, 2, 0, 0, 0, 0]) / 100.;
+            let c = p.red;
+            let at = |x: f32, y: f32| ((x - 32.) / k + 32., (y - 32.) / k + 32.);
+            g.each(|x, y| {
+                let (x, y) = at(x, y);
+                let low = y >= 27. && (x - 32.).abs() <= (57. - y) * 0.9 && y > 30.;
+                ((x - 19.5).hypot(y - 22.) <= 14.3 || (x - 44.5).hypot(y - 22.) <= 14.3 || low || ((x - 32.).abs() < 12. && (18. ..34.).contains(&y) && y > 18. + 0.) ).then_some(c)
+            });
+            g.face((32., 27.), 9., if blink { Mood::Shut } else { Mood::Open }, if k > 1.05 { Mouth::Oh } else { Mouth::Smile }, on(c));
+        }
+        "settings" => {
+            // a wheel that turns round its face
+            let c = mix(p.gray, p.violet, 0.45);
+            let turn = t * 0.1;
+            g.each(|x, y| {
+                let (d, a) = ((x - 32.).hypot(y - 32.), (y - 32.).atan2(x - 32.) + turn);
+                (d <= 23.5 + 5. * ((a * 8.).cos() * 2.2).clamp(-1., 1.)).then_some(c)
+            });
+            g.disc((32., 32.), 15.5, lit(c, 0.3));
+            g.face((32., 30.), 6., if blink { Mood::Shut } else { Mood::Open }, Mouth::Smile, on(lit(c, 0.3)));
+        }
+        "trash" => {
+            // it lifts its lid to see whether there is something
+            let up = of(&[0, 3, 6, 8, 8, 6, 3, 0, 0, 0, 0, 0]);
+            let c = mix(p.gray, p.white, 0.3);
+            g.poly(&[(11., 22.), (53., 22.), (49., 54.), (15., 54.)], c);
+            g.rr(15., 48., 34., 11., 5., c);
+            g.rr(7., 12. - up, 50., 8., 4., dim(c, 0.3));
+            g.rr(25., 7. - up, 14., 8., 3., dim(c, 0.3));
+            g.face((32., 35.), 7.5, if blink { Mood::Shut } else { Mood::Open }, if up > 4. { Mouth::Oh } else { Mouth::Smile }, on(c));
+        }
+        "partly" => {
+            // a cloud, and behind it the sun
+            let (far, c) = (of(&[0, 1, 2, 3, 4, 3, 2, 1]), lit(p.blue, 0.25));
+            g.each(|x, y| {
+                let (dx, dy) = (x - 42., y - 21.);
+                let (d, a) = (dx.hypot(dy), dy.atan2(dx) + t * 0.1);
+                (d <= 12. || (d > 14.5 && d <= 19. && (a * 8.).cos() > 0.3)).then_some(p.yellow)
+            });
+            for (x, y, r) in [(17., 44., 13.), (31., 35., 16.), (47., 45., 12.)] {
+                g.disc((x - far / 2., y), r, c);
+            }
+            g.rr(8. - far / 2., 42., 48., 15., 7.5, c);
+            g.face((31. - far / 2., 41.), 7.5, if blink { Mood::Shut } else { Mood::Open }, Mouth::Smile, on(c));
+        }
+        "colors" => {
+            // a drop that is never of one colour
+            let all = [p.violet, p.blue, p.cyan, p.green, p.yellow, p.orange, p.red];
+            let k = (n / 3).rem_euclid(7) as usize;
+            let (a, b) = (all[k], all[(k + 1) % 7]);
+            let high = 60. - of(&[4, 6, 8]) * 2.5 - 8.;
+            g.each(|x, y| {
+                let body = (x - 32.).hypot(y - 38.) <= 21.;
+                let tip = y < 32. && y > 4. && (x - 32.).abs() <= 20. * ((y - 4.) / 28.).powf(1.25);
+                (body || tip).then_some(if y > high + (x * 0.22 + t).sin() * 2. { b } else { a })
+            });
+            g.face((32., 35.), 7.5, if blink { Mood::Shut } else { Mood::Open }, Mouth::Smile, on(a));
+        }
+        "tiling" => {
+            // three who always find room
+            let by = of(&[0, 2, 4, 6, 6, 4, 2, 0, -2, -4, -4, -2]);
+            let r = 35. + by;
+            g.rr(5., 7., r - 7., 50., 9., p.violet);
+            g.rr(r + 1., 7., 58. - r, 23. - by / 2., 8., p.yellow);
+            g.rr(r + 1., 33. - by / 2., 58. - r, 24. + by / 2., 8., p.cyan);
+            g.face((5. + (r - 7.) / 2., 28.), 5.5, if blink { Mood::Shut } else { Mood::Open }, Mouth::Smile, on(p.violet));
+        }
+        "keys" => {
+            // a key that likes to be pressed
+            let c = p.blue;
+            let down = of(&[0, 0, 4, 7, 7, 4, 0, 0, 0, 0, 0, 0]);
+            g.rr(6., 14., 52., 44., 11., dim(c, 0.32));
+            g.rr(6., 6. + down, 52., 43., 11., c);
+            g.face((32., 23. + down), 9., if down > 3. { Mood::Happy } else if blink { Mood::Shut } else { Mood::Open }, Mouth::Smile, on(c));
+        }
+        "clock" => {
+            // a clock on two feet; its hands are its nose
+            let c = p.orange;
+            let ring = if step.is_some() && n % 12 < 4 { (n % 2) as f32 * 2. - 1. } else { 0. };
+            g.line((18., 50.), (12., 59.), 6., dim(c, 0.3));
+            g.line((46., 50.), (52., 59.), 6., dim(c, 0.3));
+            g.disc((15. + ring, 12.), 8., dim(c, 0.3));
+            g.disc((49. + ring, 12.), 8., dim(c, 0.3));
+            g.disc((32., 33.), 25., c);
+            g.disc((32., 33.), 19.5, lit(c, 0.45));
+            let a = on(lit(c, 0.45));
+            g.face((32., 27.), 8., if blink { Mood::Shut } else { Mood::Open }, Mouth::None, a);
+            let (s, k) = (t * TAU / 24. + 0.5).sin_cos();
+            g.line((32., 37.), (32. + k * 11., 37. + s * 11.), 3.6, a);
+            g.line((32., 37.), (32., 30.), 3.6, a);
         }
         "folder" => {
             let up = of(&[0, 2, 4, 6, 6, 5, 6, 6, 4, 2, 0, 0]);
@@ -284,271 +514,6 @@ pub fn paint(name: &str, step: Option<i32>, p: &Paints) -> Option<Art> {
             g.rr(3., 24., 58., 32., 6., lit(p.blue, 0.12));
             g.on(|x, y, c| (c == lit(p.blue, 0.12) && y < 27.).then_some(lit(p.blue, 0.4)));
             g.on(|x, y, c| (c == lit(p.blue, 0.12) && y > 46. && (y - 46.) / 10. > bayer(x as i32 / 2, y as i32 / 2)).then_some(p.blue));
-        }
-        "shell" => {
-            g.tile(mix(p.black, p.gray, 0.5), mix(p.black, p.gray, 0.28));
-            g.rr(6., 6., 52., 52., 10., p.black);
-            g.line((15., 17.), (23., 24.), 4., p.white);
-            g.line((23., 24.), (15., 31.), 4., p.white);
-            // it types
-            let far = of(&[0, 0, 1, 2, 3, 4, 5, 5, 5, 5, 0, 0]);
-            for k in 0..far as i32 {
-                g.r(13. + k as f32 * 7., 41., 5., 4., [p.green, p.cyan, p.yellow][k as usize % 3]);
-            }
-            if step.is_none() || n % 6 < 4 {
-                if far > 0. { g.r(13. + far * 7., 38., 4., 9., p.green) } else { g.r(28., 29., 14., 4., p.white) }
-            }
-        }
-        "editor" => {
-            g.tile(p.white, mix(p.white, p.gray, 0.22));
-            let row = of(&[4, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4]) as i32;
-            let far = of(&[2, 1, 2, 1, 2, 1, 2, 1, 2, 2, 2, 2]) / 2.;
-            for (k, (w, c)) in [(30., p.violet), (40., p.blue), (24., p.green), (34., p.orange)].into_iter().enumerate() {
-                let w = if (k as i32) < row { w } else if k as i32 == row { w * far } else { 0. };
-                g.r(12., 15. + k as f32 * 9., 3., 3., soft);
-                g.rr(18., 15. + k as f32 * 9., w.max(0.1), 3.5, 1.5, c);
-            }
-            let (dx, dy) = if row < 4 { (far * 14. - 16., row as f32 * 9. - 26.) } else { (0., 0.) };
-            let (a, b) = ((54. + dx, 19. + dy), (34. + dx, 46. + dy));
-            g.line(a, b, 8.5, dim(p.orange, 0.15));
-            g.line((a.0 - 1.2, a.1 - 0.9), (b.0 - 1.2, b.1 - 0.9), 4., lit(p.yellow, 0.1));
-            g.disc((a.0 + 0.6, a.1 - 0.8), 4.6, p.red);
-            g.poly(&[(b.0 - 3.8, b.1 - 1.), (b.0 + 3.6, b.1 + 4.), (b.0 - 5., b.1 + 8.5)], mix(p.yellow, p.white, 0.6));
-            g.disc((b.0 - 4., b.1 + 7.), 1.7, ink);
-        }
-        "web" => {
-            g.tile(p.white, mix(p.white, p.gray, 0.25));
-            let c = (32., 32.);
-            g.disc(c, 25.5, dim(p.blue, 0.12));
-            g.each(|x, y| {
-                let d = (x - 32.).hypot(y - 32.);
-                (d <= 24.).then(|| mix(lit(p.cyan, 0.15), p.blue, (((y - 8.) / 48. * 5. + bayer(x as i32 / 2, y as i32 / 2)).floor() / 5.).clamp(0., 1.)))
-            });
-            g.on(|x, y, _| {
-                let (d, a) = ((x - 32.).hypot(y - 32.), (y - 32.).atan2(x - 32.) / TAU * 24.);
-                let long = (a.round() as i32).rem_euclid(2) == 0;
-                ((a - a.round()).abs() < 0.16 && d <= 22.5 && d > if long { 18. } else { 20. }).then_some(p.white)
-            });
-            // the needle finds its way
-            let a = step.map_or(0., |_| (t * 0.55).sin() * 1.1 * (1. - (t % 24.) / 40.)) - TAU / 8.;
-            let (s, k) = a.sin_cos();
-            let at = |f: f32, q: f32| (32. + k * f - s * q, 32. + s * f + k * q);
-            g.poly(&[at(19., 0.), at(0., 4.2), at(0., -4.2)], p.red);
-            g.poly(&[at(-19., 0.), at(0., 4.2), at(0., -4.2)], p.white);
-            g.disc(c, 1.8, dim(p.blue, 0.3));
-        }
-        "notes" => {
-            g.tile(p.white, mix(p.white, p.yellow, 0.12));
-            g.on(|_, y, c| (y < 19.).then_some(if y > 17. { dim(p.yellow, 0.25) } else { mix(c, p.yellow, 0.92) }));
-            g.on(|x, y, _| ((20. ..22.).contains(&y) && (x as i32 / 2) % 3 == 0).then_some(soft));
-            let w = of(&[3, 0, 0, 1, 1, 2, 2, 3, 3, 3]) as i32;
-            for (k, far) in [(0, 36.), (1, 30.), (2, 22.)] {
-                let y = 28. + k as f32 * 9.;
-                g.r(12., y + 4., 40., 1., mix(p.white, p.gray, 0.3));
-                if k <= w - (w < 3) as i32 || w == 3 {
-                    let half = if k == w && n % 2 == 1 { 0.5 } else { 1. };
-                    g.r(12., y, far * half, 3., mix(ink, p.gray, 0.4));
-                }
-            }
-        }
-        "calendar" => {
-            g.tile(p.white, mix(p.white, p.gray, 0.14));
-            let day = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"][p.today.1.rem_euclid(7) as usize];
-            g.on(|_, y, c| (y < 20.).then_some(mix(c, p.red, 0.94)));
-            g.text(day, 15, 6, 2, p.white);
-            // the sheet is torn off, and there is another
-            let turn = of(&[0, 0, 3, 9, 18, 30, 0, 0, 0, 0, 0, 0]);
-            let t = p.today.0.to_string();
-            let w = t.len() as i32 * 24 - 4;
-            g.text(&t, 32 - w / 2, 25, 4, ink);
-            if turn > 0. {
-                let y = 20. + turn;
-                g.on(|x, j, _| (j > 20. && j < y + 3.).then_some(if j > y { dim(p.white, 0.25) } else { mix(p.white, p.gray, 0.1 + 0.1 * ((x + j) as i32 / 3 % 2) as f32) }));
-            }
-        }
-        "reminders" => {
-            g.tile(p.white, mix(p.white, p.gray, 0.14));
-            let done = of(&[1, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3]) as usize;
-            for (k, c) in [p.blue, p.orange, p.red].into_iter().enumerate() {
-                let y = 17. + k as f32 * 15.;
-                g.disc((16., y), 5.5, c);
-                if k < done {
-                    g.line((13.5, y), (15.5, y + 2.2), 1.9, p.white);
-                    g.line((15.5, y + 2.2), (19., y - 2.), 1.9, p.white);
-                } else {
-                    g.disc((16., y), 3.6, p.white);
-                }
-                g.rr(26., y - 1.7, [26., 20., 24.][k], 3.5, 1.5, if k < done { soft } else { mix(ink, p.gray, 0.5) });
-            }
-        }
-        "music" => {
-            g.tile(lit(mix(p.red, p.violet, 0.25), 0.18), dim(p.red, 0.05));
-            let (a, b) = (of(&[0, -3, -5, -2, 0, 1]), of(&[0, 1, 0, -3, -5, -2]));
-            let (ya, yb) = (44. + a, 40. + b);
-            g.disc((21., ya), 6.2, p.white);
-            g.disc((42., yb), 6.2, p.white);
-            g.r(23.4, 18. + a, 4., 26., p.white);
-            g.r(44.4, 14. + b, 4., 26., p.white);
-            g.poly(&[(23.4, 16. + a), (48.4, 11. + b), (48.4, 19. + b), (23.4, 24. + a)], p.white);
-        }
-        "books" => {
-            // an open book, whose leaf turns over
-            g.tile(lit(mix(p.orange, p.yellow, 0.2), 0.12), dim(p.orange, 0.08));
-            let side = |s: f32, far: f32, up: f32| [(32., 20. - up), (32. + s * far * 0.5, 15. - up), (32. + s * far, 18. - up), (32. + s * far, 45. - up), (32. + s * far * 0.5, 42. - up), (32., 47. - up)];
-            g.poly(&side(-1., 21., 0.), p.white);
-            g.poly(&side(1., 21., 0.), p.white);
-            let c = of(&[21, 17, 11, 4, -4, -11, -17, -21, 99, 99]);
-            if step.is_some() && c < 99. {
-                g.poly(&side(c.signum(), c.abs(), 3.5 * (1. - c.abs() / 21.)), mix(p.white, p.gray, 0.28));
-            }
-            g.r(31.2, 20., 1.6, 27., dim(p.orange, 0.3));
-            let words = mix(p.white, p.gray, 0.75);
-            for j in 0..3 {
-                let y = 24. + j as f32 * 6.;
-                g.line((16., y), (27., y + 0.6), 1.7, words);
-                if step.is_none() || c < 0. || c > 90. {
-                    g.line((37., y + 0.6), (48., y), 1.7, words);
-                }
-            }
-        }
-        "github" => {
-            g.tile(mix(p.black, p.gray, 0.3), p.black);
-            // a cat of our own, whose tail waves and whose ears listen
-            let ear = if step.is_some() && n % 9 < 2 { 2. } else { 0. };
-            let tail = of(&[0, 3, 5, 3, 0, -3, -4, -2]);
-            g.line((44., 48.), (51. + tail / 2., 40.), 4.5, p.white);
-            g.line((51. + tail / 2., 40.), (49. + tail, 33.), 4.5, p.white);
-            g.poly(&[(17., 28.), (18. - ear, 11. + ear), (30., 19.)], p.white);
-            g.poly(&[(47., 28.), (46. + ear, 11. + ear), (34., 19.)], p.white);
-            g.each(|x, y| (((x - 32.) / 16.5).powi(2) + ((y - 29.) / 13.).powi(2) <= 1.).then_some(p.white));
-            g.rr(23., 38., 18., 16., 6., p.white);
-            g.r(31., 47., 2., 8., p.black);
-            for x in [25., 39.] {
-                if blink { g.r(x - 3., 29., 6., 2., p.black) } else { g.each(|i, j| (((i - x) / 3.2).powi(2) + ((j - 29.) / 4.4).powi(2) <= 1.).then_some(p.black)) }
-            }
-            g.disc((32., 35.), 1.6, p.red);
-        }
-        "spotify" => {
-            g.tile(mix(p.black, p.gray, 0.28), p.black);
-            // the real one, its waves a little thinner and further apart, as it is seen so small; they run through it
-            g.each(|x, y| ((x - 32.).hypot(y - 32.) <= 24.6).then_some(p.green));
-            for (k, s) in SPOTIFY.iter().enumerate() {
-                let (mid, apart) = ([8.65, 12.5, 16.1][k], [-0.45, 0., 0.45][k]);
-                let sway = if step.is_none() { 0. } else { (t * 0.8 + k as f32 * 1.1).sin() * 0.5 };
-                let s: Vec<P> = s.iter().map(|p| (p.0 as f32 * 0.0205 + 7.4, ((p.1 as f32 * 0.01 - mid) * 0.95 + mid + apart + sway) * 2.05 + 7.4)).collect();
-                g.shape(&[s], |_, _| mix(p.black, p.gray, 0.1));
-            }
-        }
-        "chat" => {
-            g.tile(lit(p.green, 0.22), dim(p.green, 0.1));
-            // the handset rings in its bubble
-            let ring = if step.is_some() && n % 12 < 7 { (t * 2.4).sin() * 0.2 } else { 0. };
-            let parts: Vec<Vec<P>> = WHATSAPP.iter().enumerate().map(|(k, s)| {
-                s.iter().map(|p| {
-                    let (x, y) = (p.0 as f32 * 0.01 - 12., p.1 as f32 * 0.01 - 12.);
-                    let (s, c) = if k == 0 { ring.sin_cos() } else { (0., 1.) };
-                    ((x * c - y * s) * 1.94 + 32., (x * s + y * c) * 1.94 + 32.)
-                }).collect()
-            }).collect();
-            g.shape(&parts, |_, _| p.white);
-        }
-        "machine" => {
-            g.tile(mix(p.black, p.gray, 0.42), mix(p.black, p.gray, 0.2));
-            g.rr(7., 10., 50., 44., 7., p.black);
-            g.on(|x, y, c| (c == p.black && ((x as i32 - 7) % 10 == 0 || (y as i32 - 10) % 10 == 0) && round((8., 11., 48., 42.), 6., x, y)).then_some(mix(p.black, p.green, 0.22)));
-            // a heart that beats from right to left
-            let at = |x: f32| {
-                let q = (x + t * 4.).rem_euclid(40.);
-                33. + if (14. ..17.).contains(&q) { -(q - 14.) * 5. } else if (17. ..22.).contains(&q) { -15. + (q - 17.) * 5.6 } else if (22. ..25.).contains(&q) { 13. - (q - 22.) * 4.3 } else if (32. ..36.).contains(&q) { -3. } else { 0. }
-            };
-            for x in 9..54 {
-                g.line((x as f32, at(x as f32)), (x as f32 + 1., at(x as f32 + 1.)), 2.6, p.green);
-            }
-        }
-        "settings" => {
-            g.tile(mix(p.white, p.gray, 0.55), mix(p.gray, p.black, 0.25));
-            let (turn, back) = (t * 0.13, -t * 0.21);
-            let wheel = |x: f32, y: f32, r: f32, teeth: f32, turn: f32, deep: f32| {
-                let (d, a) = ((x - 32.).hypot(y - 32.), (y - 32.).atan2(x - 32.) + turn);
-                d <= r - if (a * teeth).cos() > 0. { 0. } else { deep }
-            };
-            g.each(|x, y| wheel(x, y, 24.5, 24., turn, 2.6).then_some(mix(p.black, p.gray, 0.25)));
-            g.ring((32., 32.), 15.5, 19.5, mix(p.white, p.gray, 0.2));
-            g.each(|x, y| wheel(x, y, 13., 10., back, 2.6).then_some(mix(p.white, p.gray, 0.1)));
-            g.on(|x, y, c| {
-                let (d, a) = ((x - 32.).hypot(y - 32.), (y - 32.).atan2(x - 32.) - back);
-                (d < 16. && d > 3. && (a * 1.5).cos().abs() < 0.16).then_some(mix(c, p.black, 0.75))
-            });
-            g.disc((32., 32.), 4., mix(p.black, p.gray, 0.25));
-        }
-        "trash" => {
-            let up = of(&[0, 3, 6, 8, 6, 3, 0, 3, 6, 3, 0, 0]);
-            let (a, b) = (mix(p.white, p.gray, 0.18), mix(p.white, p.gray, 0.62));
-            g.poly(&[(13., 17.), (51., 17.), (47., 60.), (17., 60.)], a);
-            g.each(|x, y| (((x - 32.) / 15.).powi(2) + ((y - 58.) / 3.5).powi(2) <= 1.).then_some(a));
-            g.on(|x, y, _| {
-                let q = (x - 32.) / (19. - (y - 17.) * 0.095);
-                (y > 21. && ((q * 5.).rem_euclid(1.) < 0.34 || (y as i32) % 13 < 2)).then_some(b)
-            });
-            g.on(|x, y, c| (x < 20. + (y - 17.) * 0.09 && y > 20.).then_some(lit(c, 0.35)));
-            g.rr(9., 11. - up, 46., 7., 3., mix(p.white, p.gray, 0.36));
-            g.rr(11., 12. - up, 42., 2.5, 1., p.white);
-            g.rr(26., 6. - up.min(5.), 12., 6., 2., mix(p.white, p.gray, 0.5));
-        }
-        "partly" => {
-            g.tile(p.blue, lit(p.cyan, 0.25));
-            let (sun, far) = (of(&[0, 0, 1, 1, 2, 2, 1, 1]), of(&[0, 1, 2, 3, 4, 3, 2, 1]));
-            g.each(|x, y| {
-                let (dx, dy) = (x - 25., y - 23.);
-                let (d, a) = (dx.hypot(dy), dy.atan2(dx) + t * 0.1);
-                (d <= 9. || (d > 11.5 && d <= 15. + sun && (a * 8.).cos() > 0.45)).then_some(p.yellow)
-            });
-            for (x, y, r) in [(27., 43., 8.), (38., 38., 11.), (48., 44., 7.)] {
-                g.disc((x + far, y), r, p.white);
-            }
-            g.rr(21. + far, 43., 32., 8., 4., p.white);
-        }
-        "colors" => {
-            g.tile(p.white, mix(p.white, p.gray, 0.2));
-            let all = [p.red, p.orange, p.yellow, p.green, p.cyan, p.blue, p.violet];
-            g.each(|x, y| {
-                let (d, a) = ((x - 32.).hypot(y - 32.), ((y - 32.).atan2(x - 32.) / TAU * 7. + t * 0.25).rem_euclid(7.));
-                let c = mix(all[a as usize % 7], all[(a as usize + 1) % 7], (a.fract() * 4.).floor() / 4.);
-                (d <= 24. && d > 8.).then(|| mix(p.white, c, (((d - 4.) / 12. * 4.).floor() / 4.).clamp(0.25, 1.)))
-            });
-            g.disc((32., 32.), 6., p.white);
-            g.ring((32., 32.), 23.4, 25., mix(p.white, p.gray, 0.5));
-        }
-        "tiling" => {
-            g.tile(mix(p.violet, p.blue, 0.3), dim(p.blue, 0.2));
-            let by = of(&[0, 2, 4, 6, 6, 4, 2, 0, -2, -4, -4, -2]);
-            let r = 32. + by;
-            g.rr(11., 12., r - 13., 40., 4., p.white);
-            g.rr(r + 1., 12., 52. - r, 19., 4., p.yellow);
-            g.rr(r + 1., 34., 52. - r, 18., 4., p.cyan);
-            g.r(14., 17., r - 19., 2., soft);
-        }
-        "keys" => {
-            g.tile(mix(p.white, p.gray, 0.3), p.gray);
-            for k in 0..9 {
-                let (i, j) = ((k % 3) as f32, (k / 3) as f32);
-                let down = if step.is_some() && n % 9 == k { 2. } else { 0. };
-                g.rr(9. + i * 16., 11. + j * 15., 14., 13., 3., mix(p.black, p.gray, 0.5));
-                g.rr(9. + i * 16., 10. + j * 15. + down, 14., 11., 3., if down > 0. { p.yellow } else { p.white });
-            }
-        }
-        "clock" => {
-            g.tile(mix(p.black, p.gray, 0.25), p.black);
-            g.disc((32., 32.), 24., p.white);
-            for k in 0..12 {
-                let (s, c) = (k as f32 * TAU / 12.).sin_cos();
-                g.line((32. + c * 19., 32. + s * 19.), (32. + c * 21.5, 32. + s * 21.5), if k % 3 == 0 { 2.6 } else { 1.4 }, ink);
-            }
-            for (a, l, w, c) in [(t * TAU / 144. + 5.3, 11., 3.4, ink), (t * TAU / 12. + 0.6, 17., 2.6, ink), (t * 0.5 - 2.4, 19., 1.2, p.red)] {
-                let (s, k) = a.sin_cos();
-                g.line((32., 32.), (32. + k * l, 32. + s * l), w, c);
-            }
-            g.disc((32., 32.), 2.4, p.red);
         }
         // what lies in a folder: a sheet with what it is
         "doc" | "doc-notes" | "doc-web" | "doc-picture" | "doc-film" | "doc-music" | "doc-book" | "doc-shell" | "doc-editor" => {
@@ -610,47 +575,53 @@ pub fn paint(name: &str, step: Option<i32>, p: &Paints) -> Option<Art> {
             }
         }
         "claude" => {
-            g.tile(lit(p.orange, 0.1), dim(p.orange, 0.15));
             // a star whose rays breathe
-            for r in 0..10 {
-                let a = r as f32 * TAU / 10. + 0.1 + t * 0.05;
-                let long = 20. + if step.is_some() { (t * 0.9 + r as f32 * 2.4).sin() * 4. } else { [2., -1., 1., -2., 0.][r % 5] };
-                g.line((32. + a.cos() * 3., 32. + a.sin() * 3.), (32. + a.cos() * long, 32. + a.sin() * long), 4.6, p.white);
+            let c = p.orange;
+            for r in 0..9 {
+                let a = r as f32 * TAU / 9. - 0.35 + t * 0.03;
+                let long = 23. + if step.is_some() { (t * 0.9 + r as f32 * 2.4).sin() * 3. } else { [1., -1., 2., -2., 0.][r % 5] };
+                g.line((32., 32.), (32. + a.cos() * long, 32. + a.sin() * long), 9., c);
             }
+            g.disc((32., 32.), 16.5, c);
+            g.face((32., 30.), 6.5, if blink { Mood::Shut } else { Mood::Open }, Mouth::Smile, on(c));
         }
         "opencode" => {
-            g.tile(mix(p.black, p.gray, 0.42), mix(p.black, p.gray, 0.16));
-            // a square room, and somebody who walks in it
-            g.r(18., 13., 28., 38., p.white);
-            g.r(25., 20., 14., 24., mix(p.black, p.gray, 0.2));
-            let y = of(&[0, 0, 2, 5, 8, 11, 13, 13, 11, 8, 5, 2]);
-            g.r(25., 20. + y, 14., 11., mix(p.gray, p.cyan, 0.5));
+            // one who reads what he writes: his eyes go along the lines
+            let c = mix(p.gray, p.black, 0.35);
+            let x = of(&[-6, -4, -2, 0, 2, 4, 6, 6, 0, -6, -6, -6]);
+            let y = of(&[0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 2, 1]);
+            g.line((32., 15.), (32., 7.), 4., c);
+            g.disc((32., 6.5), 4.5, p.cyan);
+            g.rr(6., 14., 52., 43., 11., c);
+            g.rr(13., 22., 38., 20., 7., mix(p.black, c, 0.15));
+            for d in [-6., 6.] {
+                if blink { g.rr(29. + d + x, 31. + y, 6., 2.6, 1.3, p.cyan) } else { g.rr(29. + d + x, 26. + y, 6., 10., 2.5, p.cyan) }
+            }
+            g.rr(24., 48., 16., 3.6, 1.8, on(c));
         }
         "store" => {
-            g.tile(lit(p.cyan, 0.15), p.blue);
-            // a bag, and something good hops in it
-            let up = of(&[0, 2, 5, 8, 9, 8, 5, 2, 0, 1, 2, 1]);
-            g.ring((32., 24.), 7., 10.5, p.white);
-            g.rr(24., 17. - up, 16., 16., 3., mix(p.yellow, p.white, 0.25));
-            g.r(30.5, 17. - up, 3., 16., p.red);
-            g.rr(14., 24., 36., 28., 5., p.white);
-            g.r(14., 24., 36., 3., dim(p.white, 0.12));
-            for x in [25., 36.] {
-                if blink { g.r(x - 1., 36., 5., 2., ink) } else { g.rr(x, 33., 3.5, 6., 1.5, ink) }
-            }
-            for (x, y) in [(28., 43.), (30., 45.), (32., 45.5), (34., 45.), (36., 43.)] {
-                g.r(x - 1., y, 2.5, 2., ink);
-            }
+            // a bag that is glad about what comes
+            let c = p.violet;
+            let up = of(&[0, 1, 3, 4, 4, 3, 1, 0, 0, 1, 1, 0]);
+            g.ring((32., 19. - up / 2.), 8.5, 13., dim(c, 0.28));
+            g.poly(&[(10., 20.), (54., 20.), (58., 50.), (6., 50.)], c);
+            g.rr(6., 42., 52., 17., 8., c);
+            g.face((32., 34.), 9., if up > 2. { Mood::Happy } else if blink { Mood::Shut } else { Mood::Open }, Mouth::Smile, on(c));
         }
         n if n.starts_with("letter-") || n == "program" => {
+            // its first letter, in a soft stone
             let l = n.strip_prefix("letter-").and_then(|n| n.chars().next()).unwrap_or('W');
             let c = [p.red, p.blue, p.green, p.violet, p.orange, p.cyan][l as usize % 6];
-            g.tile(lit(c, 0.12), dim(c, 0.14));
+            g.rr(5., 6., 54., 52., 20., c);
             let y = of(&[0, -1, -3, -4, -3, -1, 0, 0, 1, 1, 0, 0]);
-            g.text(&l.to_string(), 20, 15 + y as i32 + 1, 5, dim(c, 0.4));
-            g.text(&l.to_string(), 20, 14 + y as i32, 5, p.white);
+            g.text(&l.to_string(), 20, 14 + y as i32, 5, on(c));
         }
         _ => return None,
+    }
+    // all of the cast are a little soft: they stretch and sink down again
+    if step.is_some() && !name.starts_with("doc") && name != "folder" {
+        let k = [0., 0.05, 0.07, 0.03, -0.03, -0.05, -0.02, 0.02, 0.03, 0.01, 0., 0.][n.rem_euclid(12) as usize];
+        g.soft(1. - k * 0.7, 1. + k);
     }
     Some(g)
 }
@@ -675,25 +646,10 @@ pub fn get(name: &str, step: Option<i32>, p: &Paints) -> Option<Rc<Art>> {
             if p.edge && (name.starts_with("doc") || name == "trash") {
                 a.outline(mix(p.black, p.gray, 0.5));
             }
-            if p.big {
-                a.chunky();
-            }
             Rc::new(a.done())
         })).clone()
     })
 }
-
-// The outlines of two well known signs, after the files of Simple Icons (CC0), in hundredths of a box of 24.
-const SPOTIFY: [&[(i16, i16)]; 3] = [
-    &[(1908, 1068), (1807, 1015), (1697, 971), (1580, 934), (1458, 906), (1332, 884), (1205, 871), (1079, 864), (954, 864), (834, 871), (720, 885), (613, 904), (501, 933), (472, 934), (431, 921), (399, 895), (378, 858), (374, 814), (381, 786), (394, 761), (413, 741), (437, 725), (562, 692), (684, 670), (813, 655), (948, 647), (1088, 647), (1229, 655), (1371, 670), (1512, 695), (1649, 728), (1781, 770), (1906, 821), (2035, 890), (2064, 924), (2077, 965), (2075, 1010), (2064, 1038), (2035, 1065), (1995, 1080), (1951, 1082), (1908, 1068)],
-    &[(1896, 1404), (1879, 1423), (1849, 1442), (1826, 1448), (1803, 1448), (1781, 1441), (1686, 1387), (1595, 1347), (1500, 1312), (1400, 1284), (1298, 1261), (1193, 1246), (1087, 1237), (982, 1234), (876, 1239), (773, 1251), (673, 1270), (576, 1296), (540, 1298), (506, 1288), (478, 1267), (462, 1236), (460, 1200), (475, 1155), (491, 1138), (511, 1126), (633, 1093), (748, 1072), (865, 1060), (984, 1055), (1103, 1058), (1222, 1068), (1339, 1086), (1454, 1111), (1566, 1144), (1673, 1184), (1776, 1230), (1872, 1284), (1895, 1304), (1909, 1335), (1911, 1358), (1907, 1382), (1896, 1404)],
-    &[(1752, 1734), (1739, 1750), (1714, 1766), (1678, 1769), (1503, 1682), (1425, 1653), (1344, 1630), (1260, 1612), (1174, 1600), (1084, 1593), (896, 1597), (798, 1607), (584, 1646), (564, 1646), (538, 1635), (517, 1615), (504, 1590), (502, 1560), (519, 1526), (549, 1503), (671, 1477), (888, 1451), (993, 1446), (1095, 1448), (1194, 1456), (1290, 1470), (1383, 1490), (1473, 1516), (1559, 1548), (1642, 1587), (1732, 1637), (1747, 1650), (1761, 1686), (1761, 1705), (1752, 1734)],
-];
-const WHATSAPP: [&[(i16, i16)]; 3] = [
-    &[(1747, 1438), (1553, 1345), (1508, 1334), (1482, 1350), (1379, 1478), (1361, 1489), (1345, 1489), (1269, 1458), (1209, 1427), (1108, 1357), (1058, 1313), (1002, 1251), (945, 1176), (908, 1113), (911, 1086), (984, 998), (1004, 960), (1007, 941), (1003, 920), (908, 692), (890, 660), (872, 645), (784, 640), (747, 647), (712, 670), (666, 722), (632, 779), (613, 829), (602, 890), (603, 961), (609, 997), (642, 1097), (670, 1153), (708, 1213), (829, 1371), (916, 1464), (969, 1512), (1090, 1605), (1157, 1646), (1247, 1689), (1352, 1728), (1434, 1753), (1500, 1761), (1560, 1759), (1619, 1747), (1678, 1720), (1736, 1680), (1779, 1631), (1792, 1597), (1804, 1549), (1807, 1483), (1796, 1464), (1747, 1438)],
-    &[(1205, 2178), (1099, 2173), (995, 2156), (893, 2128), (795, 2090), (665, 2019), (291, 2118), (391, 1753), (322, 1635), (285, 1550), (255, 1463), (234, 1373), (221, 1282), (217, 1189), (226, 1055), (252, 927), (294, 805), (352, 691), (423, 586), (507, 491), (602, 407), (707, 336), (821, 279), (943, 236), (1071, 210), (1205, 201), (1271, 203), (1400, 220), (1462, 235), (1584, 276), (1699, 333), (1753, 367), (1856, 446), (1904, 491), (1970, 563), (2027, 640), (2077, 724), (2119, 811), (2152, 903), (2175, 997), (2189, 1093), (2194, 1190), (2184, 1324), (2158, 1453), (2116, 1574), (2058, 1689), (1987, 1794), (1903, 1889), (1808, 1972), (1703, 2043), (1589, 2101), (1467, 2143), (1339, 2169), (1205, 2179)],
-    &[(2046, 349), (1960, 270), (1866, 200), (1766, 140), (1661, 90), (1551, 51), (1437, 22), (1322, 5), (1205, 0), (1044, 11), (889, 43), (743, 94), (605, 163), (479, 248), (365, 349), (264, 463), (179, 589), (109, 727), (58, 873), (27, 1028), (16, 1189), (20, 1293), (34, 1396), (56, 1497), (87, 1596), (127, 1692), (174, 1784), (6, 2400), (636, 2235), (743, 2286), (854, 2327), (969, 2356), (1086, 2373), (1204, 2379), (1366, 2369), (1521, 2337), (1667, 2286), (1805, 2217), (1931, 2131), (2045, 2031), (2146, 1916), (2231, 1790), (2301, 1653), (2352, 1506), (2383, 1351), (2394, 1190), (2389, 1073), (2372, 958), (2344, 845), (2305, 735), (2255, 629), (2195, 529), (2125, 435), (2046, 349)],
-];
 
 #[cfg(test)]
 mod tests {
@@ -703,10 +659,10 @@ mod tests {
     fn all_are_there_and_move() {
         let (pal, sh) = crate::config::Config::default().palette();
         for real in [false, true] {
-            let p = Paints::new(&pal, &sh, real, false, (28, 4));
+            let p = Paints::new(&pal, &sh, real, (28, 4));
             for n in ALL {
                 let a = paint(n, None, &p).unwrap();
-                assert!(a.v.iter().flatten().count() > 1200, "{n}");
+                assert!(a.v.iter().flatten().count() > 900, "{n}");
                 assert!((0..14).any(|s| paint(n, Some(s), &p).unwrap().v != a.v), "{n} stands still");
             }
         }
@@ -721,12 +677,9 @@ mod tests {
         let (pal, sh) = c.palette();
         let s = schemes().iter().find(|s| s.0 == "gruvbox-dark-hard").unwrap().2;
         for r in 0..rows {
-            let p = match r { 0..=2 => Paints::new(&pal, &sh, true, false, (28, 4)), 3 => Paints::new(&pal, &sh, false, false, (28, 4)), 4 => Paints::new(&worn(&s), &inside(&s), true, false, (2, 5)), _ => Paints::new(&worn(&s), &inside(&s), false, false, (2, 5)) };
+            let p = match r { 0..=2 => Paints::new(&pal, &sh, true, (28, 4)), 3 => Paints::new(&pal, &sh, false, (28, 4)), 4 => Paints::new(&worn(&s), &inside(&s), true, (2, 5)), _ => Paints::new(&worn(&s), &inside(&s), false, (2, 5)) };
             for (k, n) in ALL.iter().enumerate() {
-                let mut a = paint(n, [None, Some(3), Some(7), None, None, None][r as usize], &p).unwrap();
-                if std::env::var_os("PAPERDESK_CHUNKY").is_some() {
-                    a.chunky();
-                }
+                let a = paint(n, [None, Some(3), Some(7), None, None, None][r as usize], &p).unwrap();
                 for i in 0..N * N {
                     if let Some(c) = a.v[i as usize] {
                         let at = (((r * 66 + i / N) * w + k as i32 * 66 + i % N) * 3) as usize;

@@ -64,8 +64,14 @@ pub struct Win {
     pub squeezed: Option<(Place, Place)>,
     /// since when it is seen as it is
     pub since: Instant,
+    /// so many steps larger or smaller than all else
+    pub lens: i32,
 }
 impl Win {
+    /// How many of the terminal's pixels one of ours is in there.
+    pub fn p(&self, g: &Geo) -> i32 {
+        if g.pixels && !matches!(self.inside, Inside::Shell(_) | Inside::Web(_)) { (g.p + self.lens).clamp(1, 8) } else { g.p }
+    }
     pub fn place(&self) -> (i32, i32, i32, i32) {
         (self.x, self.y, self.w, self.h)
     }
@@ -375,6 +381,8 @@ pub struct Desk {
     pub visited: Vec<(String, String)>,
     leaf_tap: ((u64, usize), Instant),
     /// what glides to another place, or has become another thing: from, to, since when, and for how long
+    /// how much larger or smaller the windows of an app are to come, by its icon
+    lenses: std::collections::HashMap<String, i32>,
     pub panes: crate::kept::Panes,
     /// the pages that lie free: their windows, and the number of their picture
     pub films: Vec<(u64, usize)>,
@@ -435,6 +443,7 @@ impl Desk {
             visited: std::fs::read(files::home_data().join("visited.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
             leaf_tap: ((0, 0), Instant::now()),
             wings: Default::default(),
+            lenses: Default::default(),
             panes: Default::default(),
             films: vec![],
             paged: false,
@@ -757,8 +766,9 @@ impl Desk {
         matches!(self.held, Some(Held::App(i, m)) if i == id && m == n)
     }
     fn app_drag(&mut self, id: u64, n: usize, p: (i32, i32), done: bool) {
-        let at = (p.0 / self.geo.p, p.1 / self.geo.p);
         let Some(i) = self.index(id) else { return };
+        let q = self.wins[i].p(&self.geo);
+        let at = (p.0 / q, p.1 / q);
         if let Inside::App(a) = &mut self.wins[i].inside {
             let r = a.drag(n, at, done);
             self.said(i, r);
@@ -771,10 +781,11 @@ impl Desk {
     /// A slider in the settings goes to where the hand is.
     fn slide_to(&mut self, id: u64, r: usize, x: i32, w: i32, p: (i32, i32)) {
         let Some(Inside::Settings { tab, .. }) = self.index(id).map(|i| &self.wins[i].inside) else { return };
+        let q = self.index(id).map_or(self.geo.p, |i| self.wins[i].p(&self.geo));
         let rows = settings::rows(*tab, &self.store);
         let Some(row) = rows.get(r) else { return };
         let settings::Kind::Choice(c) = &row.kind else { return };
-        let t = ((p.0 as f32 / self.geo.p as f32 - x as f32) / w.max(1) as f32).clamp(0., 1.);
+        let t = ((p.0 as f32 / q as f32 - x as f32) / w.max(1) as f32).clamp(0., 1.);
         let v = c[(t * (c.len() - 1) as f32).round() as usize].0.clone();
         if self.store.get(&row.path) != Some(&v) {
             self.store.set(&row.path, v);
@@ -2759,7 +2770,9 @@ impl Desk {
                     self.hops.push((icon.clone(), Instant::now()));
                 }
                 let shell = matches!(inside, Inside::Shell(_));
+                let lens = self.lenses.get(&icon_of).copied().unwrap_or(0);
                 self.wins.push(Win {
+                    lens,
                     id,
                     name,
                     icon,
@@ -3013,7 +3026,18 @@ impl Desk {
                 self.set("web.zoom", size.into());
                 self.tell(format!("Pages {size}%"));
             }
-            _ => self.tell("In a shell or on a page"),
+            _ if !self.geo.pixels => self.tell("Only where pictures can be shown"),
+            _ => {
+                // the least is half as large, the most three times
+                let p = self.geo.p;
+                let w = &mut self.wins[i];
+                let now = w.p(&self.geo);
+                let to = match how { "larger" => now + 1, "smaller" => now - 1, _ => p }.clamp((p / 2).max(1), (p * 3).min(8));
+                w.lens = to - p;
+                let name = w.icon.clone();
+                self.lenses.insert(name, to - p);
+                self.tell(format!("Size {}%", to * 100 / p));
+            }
         }
     }
     pub fn command(&mut self, id: &str) {
@@ -4385,8 +4409,8 @@ impl Desk {
         let (moves, wheel) = (b & 32 != 0, b & 64 != 0);
         if wheel {
             // with Ctrl the text gets larger and smaller
-            let shell = |id: &u64| self.index(*id).filter(|i| matches!(self.wins[*i].inside, Inside::Shell(_)));
-            if let (Some(Act::Inside(id)), true) = (&act, b & 16 != 0 && b & 2 == 0) {
+            let shell = |id: &u64| self.index(*id);
+            if let (Some(Act::Inside(id) | Act::App(id, _)), true) = (&act, b & 16 != 0 && b & 2 == 0) {
                 if let Some(i) = shell(id) {
                     return self.size(i, if b & 1 == 0 { "larger" } else { "smaller" });
                 }
@@ -4820,8 +4844,9 @@ impl Desk {
                 let twice = self.tap.2 == 100 + n as u32 && self.tap.0.elapsed().as_millis() < 450;
                 self.tap = (Instant::now(), p, if twice { 1 } else { 100 + n as u32 });
                 if let Some(i) = i {
+                    let q = self.wins[i].p(&g);
                     if let Inside::App(a) = &mut self.wins[i].inside {
-                        let at = (p.0 / g.p, p.1 / g.p);
+                        let at = (p.0 / q, p.1 / q);
                         if b & 3 != 2 {
                             self.held = Some(Held::App(id, n));
                         }

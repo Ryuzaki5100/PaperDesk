@@ -52,7 +52,7 @@ ssh -t my-pi desk
 | Alt+Shift+arrows | full, left half, right half, side by side |
 | Alt+X, Alt+Z | tiles, focus: only this window |
 | Alt+I, Alt+, | control center, settings |
-| Alt+=, Alt+-, Alt+0 | text in a shell (or a page) larger, smaller, as it was; also Ctrl and scroll |
+| Alt+=, Alt+-, Alt+0 | everything in this window larger, smaller, as it was: text in a shell, a page, any app; also Ctrl and scroll |
 | Alt+1 to 4 | spaces |
 | Alt+Q | leave; it keeps running |
 
@@ -239,7 +239,7 @@ picture = "~/pictures/sea.jpg"
 ```
 
 One color is enough too. "Colors" in the search opens a window with all themes, and a picker to make one. Icons take the
-theme's colors; Settings, Look, Icons has them colorful or simple, and Settings, Windows, Icon pixels large or fine.
+theme's colors; Settings, Look, Icons has them colorful or simple.
 
 ## Work on it
 
