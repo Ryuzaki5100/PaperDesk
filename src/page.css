@@ -1,0 +1,12 @@
+/* The design of the desktop for any web page; the letters come from dots.js. 1dot is one dot of the desktop. */
+:root { --desk-ink: INK1; --desk-bg: BG1; --desk-soft: SOFT1; --desk-line: LINE1; --desk-main: MAIN1; --desk-on: ON1; scroll-behavior: auto !important; }
+:root[desk-t=dark] { --desk-ink: INK2; --desk-bg: BG2; --desk-soft: SOFT2; --desk-line: LINE2; --desk-main: MAIN2; --desk-on: ON2; }
+*, *::before, *::after { border-radius: 0 !important; box-shadow: none !important; text-shadow: none !important; backdrop-filter: none !important; transition-timing-function: steps(3) !important; animation-timing-function: steps(6) !important; }
+[desk-b] { background: var(--desk-bg) !important; color: var(--desk-ink) !important; border: 1dot solid var(--desk-ink) !important; }
+[desk-b=main] { background: var(--desk-main) !important; border-color: var(--desk-main) !important; }
+[desk-b=main], [desk-b=main] * { color: var(--desk-on) !important; }
+[desk-b=yes]:hover, [desk-b=yes][aria-expanded=true], [desk-b=yes][aria-pressed=true] { background: var(--desk-soft) !important; }
+[desk-b=main]:hover { outline: 1dot solid var(--desk-main) !important; outline-offset: 1dot; }
+[desk-b]:active { transform: translate(1dot, 1dot); }
+[desk-b=field]:focus { outline: 1dot solid var(--desk-main) !important; outline-offset: 0 !important; }
+hr { border: 0 !important; border-top: 1dot solid var(--desk-line) !important; height: 0 !important; background: none !important; }

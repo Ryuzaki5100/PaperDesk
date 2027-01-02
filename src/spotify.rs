@@ -117,6 +117,31 @@ fn liked() -> Result<Value, String> {
     let slim = |t: &Value| json!({ "id": t["id"], "name": t["name"], "duration_ms": t["duration_ms"], "artists": t["artists"].as_array().map(|a| a.iter().map(|a| json!({ "id": a["id"], "name": a["name"] })).collect::<Vec<_>>()), "album": { "id": t["album"]["id"], "name": t["album"]["name"] } });
     Ok(all.iter().flat_map(|p| p["items"].as_array().map_or(&[][..], |v| v)).map(|i| slim(&i["track"])).collect::<Vec<_>>().into())
 }
+/// Songs like these, chosen by Spotify. It wants up to five songs, or a band, to start from.
+fn radio(t: &str, i: &str) -> Result<Value, String> {
+    let (me, seed, first) = match t {
+        "track" => {
+            let me = api("GET", &format!("tracks/{i}"), None)?;
+            (me.clone(), format!("seed_tracks={i}"), vec![me])
+        }
+        "artist" => (api("GET", &format!("artists/{i}"), None)?, format!("seed_artists={i}"), vec![]),
+        _ => {
+            let v = ask(&["get", "item", t, "--id", i])?;
+            let all = inside(&v, "tracks").and_then(|a| a.as_array()).map_or(vec![], |a| a.iter().map(id).filter(|i| !i.is_empty()).take(5).collect::<Vec<_>>());
+            if all.is_empty() {
+                return Err("there is no song to start from".into());
+            }
+            (inside(&v, t).unwrap_or(&v).clone(), format!("seed_tracks={}", all.join(",")), vec![])
+        }
+    };
+    let v = api("GET", &format!("recommendations?limit=50&{seed}"), None)?;
+    let mut all = first;
+    all.extend(v["tracks"].as_array().cloned().unwrap_or_default().into_iter().filter(|t| id(t) != i));
+    if all.len() < 2 {
+        return Err("Spotify knows no songs like this".into());
+    }
+    Ok(json!({ "name": me["name"], "cover": id(&all[0]["album"]), "songs": all }))
+}
 static COMES: AtomicBool = AtomicBool::new(false);
 fn ask(args: &[&str]) -> Result<Value, String> {
     let (c, l) = (home(), kept());
@@ -495,6 +520,11 @@ fn watch(rx: &mpsc::Receiver<Order>, s: &Arc<Shared>, wake: &Wake, begun: Instan
             return Ok(String::new());
         }
         if page {
+            // on a small computer this takes a while: then one hears why it is still quiet
+            if s.device.lock().is_ok_and(|d| d.is_none()) {
+                let _ = s.done.lock().map(|mut d| *d = Some("The player gets ready, then it plays"));
+                wake();
+            }
             return ready(s, wake, true).map(|d| format!("?device_id={d}"));
         }
         if s.now.lock().is_ok_and(|n| n.0.is_none()) {
@@ -610,6 +640,8 @@ enum Place {
     Next,
     Words(String),
     Thing(&'static str, String), // playlist, album, artist
+    /// songs like this one, or like those of a playlist, album, artist
+    Radio(&'static str, String),
     Find(String),
     /// before one has searched: kinds of music
     Browse,
@@ -662,6 +694,7 @@ fn fetch(p: &Place) -> Result<Value, String> {
             })
             .map_err(|e| if e.is_empty() { "it gave no answer, try again".into() } else { e })?
         }
+        Place::Radio(t, i) => radio(t, i)?,
         Place::Find(t) => ask(&["search", t])?,
         Place::Browse => api("GET", "browse/categories?limit=40", None)?,
     })
@@ -846,6 +879,14 @@ fn write(p: &Place, v: &Value) -> Made {
                 b.push(Block::Text(vec![span(if l.is_empty() { " ".into() } else { kit::bare(l) }, 1)], 0));
                 b.push(Block::Gap(5));
             }
+        }
+        Place::Radio(t, i) => {
+            let all = &v["songs"];
+            let pic = if *t == "track" { format!("sp:album/{}", st(v, "cover")) } else { format!("sp:{t}/{i}") };
+            b.push(Block::Banner { pic, kind: "Radio".into(), name: format!("{} Radio", st(v, "name")), line: format!("Spotify - {}", how_much(all, all.as_array().map_or(0, |a| a.len()))), round: false });
+            b.push(Block::Deck { list: "radio".into(), go: 0, keys: vec![] });
+            b.push(Block::Columns);
+            songs(all, "", &mut b, &mut g, 60);
         }
         Place::Thing(t, i) => {
             let me = inside(v, t).unwrap_or(v);
@@ -1130,7 +1171,7 @@ impl Spotify {
             (30, Go::Song(list, i, ..)) => self.spot.borrow().tell(Order::From(list, i)),
             (30 | 39, _) => self.spot.borrow().tell(Order::All(format!("spotify:{t}:{i}"), k == 39)),
             (37, _) => return Some(Say::Copy(format!("https://open.spotify.com/{t}/{i}"))),
-            (32, _) => self.spot.borrow().say(&["playback", "start", "radio", t, "--id", &i]),
+            (32, _) => self.go(Place::Radio(t, i)),
             (31, _) => self.spot.borrow().tell(Order::Ask("POST", format!("me/player/queue?uri=spotify:track:{i}"), "Added to the queue")),
             (34, _) => {
                 self.aim = Some(Go::Into(i));
@@ -1188,7 +1229,10 @@ impl Spotify {
             (Go::Song(list, i, ..), _) => p.tell(Order::From(list, i)),
             (Go::To(Place::Thing(t, i)), PLAY) => p.tell(Order::All(format!("spotify:{t}:{i}"), false)),
             (Go::Play(t, i, mix), _) => p.tell(Order::All(format!("spotify:{t}:{i}"), mix)),
-            (Go::Radio(t, i), _) => p.say(&["playback", "start", "radio", t, "--id", &i]),
+            (Go::Radio(t, i), _) => {
+                drop(p);
+                self.go(Place::Radio(t, i));
+            }
             (Go::Liked(mix), _) => p.say(&if mix { vec!["playback", "start", "liked", "--random"] } else { vec!["playback", "start", "liked"] }),
             (Go::To(Place::Liked), PLAY) => p.say(&["playback", "start", "liked"]),
             (Go::Speaker(i), _) => {
@@ -1383,7 +1427,7 @@ impl App for Spotify {
             },
         };
         show(p, sheet, body, GOES);
-        let (px, py) = (p.d.pointer.0 / p.g.p, p.d.pointer.1 / p.g.p);
+        let (px, py) = p.hand();
         let on = |r: R| px >= r.0 && px < r.0 + r.2 && py >= r.1 && py < r.1 + r.3;
         let mut part = 0;
         if side > 0 {

@@ -739,7 +739,7 @@ impl Page {
                     Block::Garden(days, t) => {
                         let step = garden_step(inner);
                         if ly > y - 7 * step && ly + 7 * step < y + h {
-                            let film = if p.d.pointer.1 / p.g.p > ly && p.d.pointer.1 / p.g.p < ly + 7 * step { p.plays(id) } else { None };
+                            let film = if p.hand().1 > ly && p.hand().1 < ly + 7 * step { p.plays(id) } else { None };
                             crate::widgets::garden(p, (lx, ly + 4, inner), days, step, film);
                         }
                         let ty = ly + if plain { 56 } else { 7 * step + 7 };

@@ -186,6 +186,10 @@ pub struct Look {
     pub pal: Palette,
     /// pages as they are, or in the desktop's colours
     pub own: bool,
+    /// in its whole design: its letters, edges, buttons
+    pub full: bool,
+    /// so many dots of the screen are one of the desktop's
+    pub p: i32,
     /// things move
     pub lively: bool,
 }
@@ -217,6 +221,14 @@ impl Dye {
             theme::mix(a.1, b.1, ((v - a.0) / (b.0 - a.0).max(0.001)).clamp(0., 1.))
         }));
         Dye { to: Some(to), apps: vec![], dark: !l.paper }
+    }
+    /// The grey that becomes this tone of the look in the picture.
+    fn grey(&self, c: Rgb) -> Rgb {
+        let Some(t) = &self.to else { return c };
+        let far = |a: Rgb| (0..3).map(|k| (a[k] as i32 - c[k] as i32).pow(2)).sum::<i32>();
+        let i = (0..256).min_by_key(|i| far(t[*i])).unwrap_or(0) as u8;
+        // what has a colour of its own goes through as it is
+        if far(t[i as usize]) > 300 { c } else { [i; 3] }
     }
     pub fn on(&self, rgb: &mut [u8], app: bool) {
         let Some(t) = &self.to else { return };
@@ -473,14 +485,15 @@ impl Browser {
                 ),
             )
         };
-        let (css, taught) = if p.app { clothes(if p.url.is_empty() { &p.first } else { &p.url }, &l.pal) } else { (css, String::new()) };
+        let dye = Dye::new(&l);
+        let (css, taught) = if p.app { clothes(if p.url.is_empty() { &p.first } else { &p.url }, &l.pal, &dye) } else { (css, String::new()) };
         self.page(p, "Emulation.setEmulatedMedia", json!({"features": [{"name": "prefers-color-scheme", "value": scheme}]}));
         let dark = !l.own && !l.paper;
         self.page(p, "Emulation.setAutoDarkModeOverride", json!({"enabled": dark, "photos": !l.own}));
         let back = if dark { json!({"color": {"r": 18, "g": 18, "b": 18, "a": 1}}) } else { json!({}) };
         self.page(p, "Emulation.setDefaultBackgroundColorOverride", back);
         let c = |i: u8| { let c = l.pal[i as usize]; format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]) };
-        let more = include_str!("layer.js").replace("SMALL", if crate::fox::small() { "true" } else { "false" }).replace("LIVELY", if l.lively { "true" } else { "false" }).replace("APP", if p.app { "true" } else { "false" }).replace("DARK", if l.paper { "false" } else { "true" }).replace("INK", &c(theme::TEXT)) + &taught;
+        let more = include_str!("layer.js").replace("SMALL", if crate::fox::small() { "true" } else { "false" }).replace("LIVELY", if l.lively { "true" } else { "false" }).replace("APP", if p.app { "true" } else { "false" }).replace("DARK", if l.paper { "false" } else { "true" }).replace("INK", &c(theme::TEXT)) + &taught + &design(&l, &dye, p.app);
         let js = format!("{more};(()=>{{try{{const s=new CSSStyleSheet();s.replaceSync({});document.adoptedStyleSheets=[...document.adoptedStyleSheets.filter(t=>!t.desk),s];s.desk=1}}catch(e){{}}}})()", json!(css));
         self.page(p, "Page.addScriptToEvaluateOnNewDocument", json!({"source": js}));
         self.page(p, "Runtime.evaluate", json!({"expression": js + &format!(";if(window.__deskLayer)Object.assign(window.__deskLayer,{{lively:{},dark:{}}})", l.lively, !l.paper)}));
@@ -839,18 +852,20 @@ pub fn picture(data: &str, session: &str, ack: i64, dye: &Mutex<Dye>, lenses: &m
     let dye = dye.lock().ok()?.clone();
     dye.on(&mut i, dye.apps.iter().any(|a| a == session));
     let (w, h) = (i.width() as i32, i.height() as i32);
-    Some(through(i.into_raw(), (w, h), session, ack, lenses, sharp))
+    Some(through(i.into_raw(), (w, h), session, ack, lenses, sharp, d.starts_with(b"\x89PNG")))
 }
 /// The same for one that is not packed and has its colours.
 pub fn plain(rgb: Vec<u8>, size: (i32, i32), session: &str, lenses: &mut Lenses) -> Ev {
-    through(rgb, size, session, 1, lenses, true)
+    through(rgb, size, session, 1, lenses, true, true)
 }
-fn through(rgb: Vec<u8>, (w, h): (i32, i32), session: &str, ack: i64, lenses: &mut Lenses, sharp: bool) -> Ev {
+fn through(rgb: Vec<u8>, (w, h): (i32, i32), session: &str, ack: i64, lenses: &mut Lenses, sharp: bool, exact: bool) -> Ev {
     if lenses.len() > 12 {
         lenses.clear(); // of windows that are long gone
     }
     let t = Instant::now();
-    let seen = lenses.entry(session.into()).or_default().look(rgb, w as usize, h as usize, sharp);
+    let lens = lenses.entry(session.into()).or_default();
+    lens.exact = exact;
+    let seen = lens.look(rgb, w as usize, h as usize, sharp);
     crate::pace::took("page: compare", t);
     Ev::Frame { session: session.into(), ack, w, h, seen }
 }
@@ -877,9 +892,53 @@ pub fn asks_who(url: &str) -> Option<(String, String)> {
     }
     Some((if back.starts_with("https://accounts.google.com/") { ask } else { format!("{ask}?continue={raw}") }, back))
 }
+const DOTS: &[u8] = include_bytes!("fonts/dots.bin");
+/// The letters for pages as the script wants them: kind, height, the font.
+fn letters() -> &'static str {
+    static ALL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let n = DOTS[0] as usize;
+        let mut at = 1 + n * 6;
+        let all: Vec<Value> = DOTS[1..at].chunks_exact(6).map(|h| {
+            let len = u32::from_le_bytes([h[2], h[3], h[4], h[5]]) as usize;
+            at += len;
+            json!([h[0], h[1], BASE64_STANDARD.encode(&DOTS[at - len..at])])
+        }).collect();
+        json!(all).to_string()
+    })
+}
+/// The script that gives a page the desktop's design, or takes it away again.
+fn design(l: &Look, dye: &Dye, app: bool) -> String {
+    if l.own || !(l.full || app) {
+        return ";window.__deskDots&&window.__deskDots.off();".into();
+    }
+    let hex = |c: Rgb| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
+    let sum = |c: Rgb| (c[0] as i32 * 54 + c[1] as i32 * 183 + c[2] as i32 * 19) >> 8;
+    // what becomes this once the page is turned to dark
+    let before = |c: Rgb| { let to = (238 - sum(c)) * 255 / 220; c.map(|v| (v as i32 + to - sum(c)).clamp(0, 255) as u8) };
+    let tone = |i: u8| dye.grey(l.pal[i as usize]);
+    let (ink, bg, soft, line, main) = (tone(theme::TOP), tone(theme::GROUND), tone(theme::LIFT), tone(theme::QUIET), tone(theme::TEXT));
+    let on = if (sum(main) - sum(ink)).abs() > (sum(main) - sum(bg)).abs() { ink } else { bg };
+    // on a light desktop a dark page stays a dark one
+    let one = [("INK", ink), ("BG", bg), ("SOFT", soft), ("LINE", line), ("MAIN", main), ("ON", on)].map(|(n, c)| (n, if l.paper { c } else { before(c) }));
+    let two = if l.paper { [("INK", bg), ("BG", ink), ("SOFT", main), ("LINE", line), ("MAIN", bg), ("ON", ink)] } else { [("INK", ink), ("BG", bg), ("SOFT", soft), ("LINE", line), ("MAIN", main), ("ON", on)] };
+    let mut css = if app { String::new() } else { include_str!("page.css").to_string() };
+    for (k, all) in [(1, one), (2, two)] {
+        for (n, c) in all {
+            css = css.replace(&format!(": {n}{k};"), &format!(": {};", hex(c)));
+        }
+    }
+    include_str!("dots.js")
+        .replace("unit = UNIT", &format!("unit = {}", l.p))
+        .replace("app = APP", &format!("app = {app}"))
+        .replace("turn = TURN", &format!("turn = {}", !l.paper))
+        .replace("css = CSS", &format!("css = {}", json!(css)))
+        .replace("[3, 9, PIXEL]", &format!("[3, 9, '{}']", BASE64_STANDARD.encode(include_bytes!("fonts/pixel.ttf"))))
+        .replace("fonts = FONTS", &format!("fonts = {}", letters()))
+}
 /// The clothes of a website that is a program here, and what it is taught: what all get, what we know of this one, and
 /// what lies in `~/.config/paperdesk/web/<its host>.css` and `.js`. Colours go by their names: GROUND LIFT DEEP QUIET TEXT TOP SEL.
-fn clothes(url: &str, pal: &Palette) -> (String, String) {
+fn clothes(url: &str, pal: &Palette, dye: &Dye) -> (String, String) {
     let host = url.split("//").nth(1).unwrap_or(url).split(['/', ':', '?']).next().unwrap_or("").trim_start_matches("www.");
     let (mut css, mut js) = (include_str!("dress.css").to_string(), String::new());
     if host == "web.whatsapp.com" {
@@ -892,7 +951,7 @@ fn clothes(url: &str, pal: &Palette) -> (String, String) {
         js += &std::fs::read_to_string(own.join(format!("{host}.js"))).unwrap_or_default();
     }
     for (name, i) in [("GROUND", theme::GROUND), ("LIFT", theme::LIFT), ("DEEP", theme::DEEP), ("QUIET", theme::QUIET), ("TEXT", theme::TEXT), ("TOP", theme::TOP), ("SEL", theme::SEL)] {
-        let c = pal[i as usize];
+        let c = dye.grey(pal[i as usize]);
         css = css.replace(name, &format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]));
     }
     (css.replace("FONT", &BASE64_STANDARD.encode(include_bytes!("fonts/pixel.ttf"))), js)

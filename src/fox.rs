@@ -61,7 +61,7 @@ fn fitted(v: &[u8], (w, h): (i32, i32), (tw, th): (i32, i32)) -> Vec<u8> {
 }
 /// A light page becomes a dark one; its photos stay as they are. The page says in its first line of points that it
 /// wants this, and where its photos are (see `MARK`): so both always belong to the same picture.
-fn turned(v: &mut [u8], (w, h): (i32, i32), dye: &Dye, app: bool) {
+fn turned(v: &mut [u8], (w, h): (i32, i32), dye: &Dye, app: bool, last: &mut Vec<u32>) {
     let (wide, row) = (w as usize, w as usize * 3);
     if h < 4 || wide < 8 {
         return;
@@ -81,6 +81,16 @@ fn turned(v: &mut [u8], (w, h): (i32, i32), dye: &Dye, app: bool) {
             all.clear();
         }
     }
+    // caught while it was being written: then what it said before still holds
+    let mut said = all.len();
+    if matches!(kind, 0xA5C | 0xA5D) {
+        if all.is_empty() {
+            all.clone_from(last);
+            said = all.len().max(3 + n.min(200) * 5).min(wide);
+        } else {
+            last.clone_from(&all);
+        }
+    }
     // one that is only coming, white or the light grey of an empty window, says nothing yet: it does not flash
     let spot = |x: usize, y: usize| <[u8; 3]>::try_from(&v[(y * wide + x) * 3..][..3]).unwrap_or_default();
     let (r, b) = (wide - 1, h as usize - 1);
@@ -88,10 +98,11 @@ fn turned(v: &mut [u8], (w, h): (i32, i32), dye: &Dye, app: bool) {
     let pale = |c: [u8; 3]| c.iter().all(|v| *v > 150) && c.iter().max().unwrap() - c.iter().min().unwrap() < 24;
     let blank = dye.dark && all.is_empty() && pale(first) && [(r, 0), (0, b), (r, b), (wide / 2, b / 2)].iter().all(|c| spot(c.0, c.1) == first);
     let turn = blank || kind == 0xA5C && !all.is_empty();
+    let n = all.len().saturating_sub(3) / 5;
     let stay: Vec<[usize; 5]> = if all.is_empty() { vec![] } else { all[2..2 + n * 5].chunks_exact(5).map(|c| std::array::from_fn(|i| c[i] as usize)).collect() };
     // the page's own points come back from the line below
     let (top, low) = v.split_at_mut(row * 3);
-    top.chunks_exact_mut(row).for_each(|l| l[..all.len() * 3].copy_from_slice(&low[..all.len() * 3]));
+    top.chunks_exact_mut(row).for_each(|l| l[..said * 3].copy_from_slice(&low[..said * 3]));
     let share = (h as usize).div_ceil(4);
     std::thread::scope(|s| {
         for (k, part) in v.chunks_mut(share * row).enumerate() {
@@ -674,7 +685,7 @@ fn talk(s: TcpStream, said: mpsc::Receiver<Vec<u8>>, dye: Arc<Mutex<Dye>>, heard
         }
     });
     std::thread::spawn(move || {
-        let mut lenses = Default::default();
+        let (mut lenses, mut marks) = (Default::default(), HashMap::<String, Vec<u32>>::new());
         for s in made {
             let wait = if let Shot::There(.., d) = &s { *d } else { Duration::ZERO };
             let due = Instant::now() + wait;
@@ -686,7 +697,7 @@ fn talk(s: TcpStream, said: mpsc::Receiver<Vec<u8>>, dye: Arc<Mutex<Dye>>, heard
                     crate::pace::took("page: read", t);
                     let t = Instant::now();
                     let d = dye.lock().ok()?.clone();
-                    turned(&mut v, (r.2, r.3), &d, d.apps.iter().any(|a| *a == tab));
+                    turned(&mut v, (r.2, r.3), &d, d.apps.iter().any(|a| *a == tab), marks.entry(tab.clone()).or_default());
                     crate::pace::took("page: colour", t);
                     let v = if size == (r.2, r.3) { v } else { fitted(&v, (r.2, r.3), size) };
                     Some(crate::web::plain(v, size, &tab, &mut lenses))
@@ -865,7 +876,7 @@ impl Between<'_> {
             }
             t.asked = true;
             let good = now >= t.quick && t.run < 3;
-            self.say("browsingContext.captureScreenshot", json!({"context": c, "origin": "viewport", "format": {"type": "image/jpeg", "quality": if good { 0.85 } else { 0.55 }}}), For::Shot(c.clone(), good));
+            self.say("browsingContext.captureScreenshot", json!({"context": c, "origin": "viewport", "format": if good { json!({"type": "image/png"}) } else { json!({"type": "image/jpeg", "quality": 0.55}) }}), For::Shot(c.clone(), good));
         }
     }
     /// A script for every page from now on, in place of the one before; and for the one that is there.
@@ -1304,7 +1315,7 @@ c.style.cssText='all:initial;position:fixed;left:0;top:0;z-index:2147483647;poin
 const eye=new IntersectionObserver(l=>{for(const e of l){if(!e.isIntersecting){seen.delete(e.target);continue}const k=[];for(let p=e.target.parentElement;p&&p!==document.body;p=p.parentElement)if(getComputedStyle(p).overflow!=='visible')k.push(p);seen.set(e.target,k)}draw()},{rootMargin:'200px'});
 const all=()=>{for(const e of document.querySelectorAll('img,video,canvas,iframe,embed,object'))if(e!==c&&!known.has(e)){known.add(e);eye.observe(e)}};
 const draw=()=>{if(window.__desk!==s){c.remove();return}const k=devicePixelRatio,W=Math.round(innerWidth*k),H=Math.round(innerHeight*k),r=[];
-for(const[e,over]of seen){if(!e.isConnected){seen.delete(e);continue}const q=e.getBoundingClientRect();let a=q.left,t=q.top,z=q.right,u=q.bottom;for(const p of over){const o=p.getBoundingClientRect();a=Math.max(a,o.left);t=Math.max(t,o.top);z=Math.min(z,o.right);u=Math.min(u,o.bottom)}
+for(const[e,over]of seen){if(!e.isConnected){seen.delete(e);continue}if(e.checkVisibility&&!e.checkVisibility({opacityProperty:true,visibilityProperty:true}))continue;const q=e.getBoundingClientRect();let a=q.left,t=q.top,z=q.right,u=q.bottom;for(const p of over){const o=p.getBoundingClientRect();a=Math.max(a,o.left);t=Math.max(t,o.top);z=Math.min(z,o.right);u=Math.min(u,o.bottom)}
 a=Math.max(0,Math.round(a*k));t=Math.max(0,Math.round(t*k));z=Math.min(W,Math.round(z*k));u=Math.min(H,Math.round(u*k));if(z-a>2&&u-t>2)r.push([a,t,z,u,q.width>44||q.height>44?1:0])}
 const n=Math.min(r.length,200,Math.floor((W-3)/5)),v=[turn?0xA5C:0xA5D,n,...r.slice(0,n).flat()];v.push(v.reduce((a,b)=>(a*5+b)&0xFFF,0x5A3));
 const key=v.join();if(key===was&&c.isConnected)return;was=key;if(!c.isConnected)d.append(c);c.width=v.length;c.height=3;c.style.width=v.length/k+'px';c.style.height=3/k+'px';
@@ -1332,11 +1343,11 @@ mod tests {
                 v[at..at + 3].copy_from_slice(&[(p >> 8) as u8 * 17, (p >> 4 & 15) as u8 * 17, (p & 15) as u8 * 17]);
             }
         }
-        turned(&mut v, (w as i32, h as i32), &Dye::default(), false);
+        turned(&mut v, (w as i32, h as i32), &Dye::default(), false, &mut vec![]);
         let at = |x: usize, y: usize| v[(y * w + x) * 3];
         assert_eq!((at(0, 0), at(39, 11), at(20, 4), at(29, 8), at(30, 8), at(20, 9)), (18, 18, 255, 255, 18, 18));
         let mut v = plain.clone();
-        turned(&mut v, (w as i32, h as i32), &Dye::default(), false);
+        turned(&mut v, (w as i32, h as i32), &Dye::default(), false, &mut vec![]);
         assert_eq!(v, plain);
     }
     #[test]

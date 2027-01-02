@@ -31,6 +31,8 @@ pub struct Lens {
     rgb: Arc<Vec<u8>>,
     sign: Vec<[u8; BANDS]>,
     sharp: Vec<bool>,
+    /// the pictures come as they are: a small difference is one
+    pub exact: bool,
 }
 fn sign(rgb: &[u8], w: usize) -> Vec<[u8; BANDS]> {
     rgb.chunks_exact(w * 3)
@@ -63,7 +65,7 @@ impl Lens {
         let new = sign(&rgb, w);
         let all = w.div_ceil(Q) * h.div_ceil(Q);
         if (self.w, self.h) != (w, h) || w < 64 || h < 64 {
-            *self = Lens { w, h, rgb: Arc::new(rgb), sign: new, sharp: vec![sharp; all] };
+            *self = Lens { w, h, rgb: Arc::new(rgb), sign: new, sharp: vec![sharp; all], exact: self.exact };
             return Seen { rgb: self.rgb.clone(), slid: None, how: Frame::default(), same: false };
         }
         let old = &self.sign;
@@ -91,7 +93,7 @@ impl Lens {
         let mut out = rgb;
         let (cols, rows) = (w.div_ceil(Q), h.div_ceil(Q));
         let mut fine = vec![sharp; cols * rows];
-        let (far, near) = if sharp { (16, 2) } else { (52, 6) };
+        let (far, near) = if sharp && self.exact { (0, 0) } else if sharp { (16, 2) } else { (52, 6) };
         let mut same = slid == Some(0);
         if let Some(s) = slid {
             for by in 0..rows {

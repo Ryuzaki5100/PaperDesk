@@ -314,9 +314,9 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
                 ),
                 pick(
                     "web.look",
-                    "Colors",
+                    "Design",
                     "of pages; photos keep theirs",
-                    &[("theme", "As the look"), ("own", "Their own")],
+                    &[("desk", "PaperDesk"), ("theme", "Only the colors"), ("own", "Normal")],
                 ),
                 pick("web.tabs", "Tabs", "Ctrl+B changes it", &[("side", "Beside the page"), ("hover", "When the hand comes"), ("none", "Hidden")]),
                 pick("web.tabs_at", "Their side", "", &[("left", "Left"), ("right", "Right")]),

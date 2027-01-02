@@ -1,12 +1,47 @@
-/* WhatsApp, beside dress.css */
+/* WhatsApp, laid out as one knows it and drawn like the desktop; beside dress.css. chat.js marks what has no name of its own */
 /* a phone reads the code only with a light edge round it */
 canvas[aria-label] { outline: 16px solid #fff; }
 :root, body, body.dark, .dark, .light, [data-theme] {
   --app-background: GROUND !important; --background-default: GROUND !important; --WDS-surface-default: GROUND !important; --WDS-background-wash-plain: GROUND !important;
-  --WDS-accent: TEXT !important; --WDS-accent-deemphasized: DEEP !important; --WDS-accent-emphasized: TOP !important;
+  --WDS-accent: TEXT !important; --WDS-accent-deemphasized: LIFT !important; --WDS-accent-emphasized: TOP !important;
   --WDS-content-default: TOP !important; --WDS-content-deemphasized: TEXT !important; --WDS-content-action-emphasized: TEXT !important;
 }
-[role=listitem], [role=row] { border-bottom: 1px solid QUIET !important; }
-[role=listitem]:hover, [role=row]:hover { background: DEEP !important; }
-footer, header { border-color: TEXT !important; }
-.message-in > div, .message-out > div { border: 2px solid QUIET; }
+html, body, #app, #app > div, #side, #pane-side, #main, #main footer, #main > header { background-color: GROUND !important; }
+#app > div::before, #app > div::after { background: none !important; }
+body, #app { color: TOP !important; }
+:where(#app button) { color: TOP; }
+#app header { background-color: GROUND !important; color: TOP !important; }
+:is(#side, #main, footer) :is([contenteditable], [contenteditable] *), :is([desk-c=in], [desk-c=out]) :is(.copyable-text, .copyable-text *, .selectable-text) { color: TOP !important; }
+:is([desk-c=in], [desk-c=out]) a { color: TEXT !important; }
+#main footer :is(div, span) { background-color: transparent !important; }
+/* three parts, and a line between them */
+#side { border-left: var(--dot,2px) solid TOP !important; border-right: var(--dot,2px) solid TOP !important; }
+#main > header { border-bottom: var(--dot,2px) solid TOP !important; }
+#main footer { border-top: var(--dot,2px) solid TOP !important; }
+/* who wrote: a list with lines; the one that is open is filled, as everywhere on the desktop */
+#pane-side :is([role=listitem], [role=row]) { border-bottom: var(--dot,2px) solid LIFT !important; }
+#pane-side :is([role=listitem], [role=row]) * { border-color: transparent !important; }
+#pane-side :is([role=listitem], [role=row]):hover, #pane-side :is([role=listitem], [role=row]):hover > div { background: LIFT !important; }
+#pane-side [aria-selected=true], #pane-side [aria-selected=true] > div { background: SEL !important; }
+#pane-side [aria-selected=true] :is(span, div, svg) { color: GROUND !important; }
+#pane-side span[title], #main > header span[title] { color: TOP !important; }
+#pane-side [aria-selected=true] span[title] { color: GROUND !important; }
+#pane-side img[draggable=false]:not([alt]), #main > header img { outline: var(--dot,2px) solid TOP; outline-offset: calc(0px - var(--dot,2px)); }
+/* how many are new */
+[desk-c=new] { background: TEXT !important; color: GROUND !important; }
+[desk-c=new] * { color: GROUND !important; }
+/* fields and the keys above the list */
+[desk-c=field] { background: GROUND !important; border: var(--dot,2px) solid TOP !important; }
+[desk-c=field] * { background: none !important; }
+#side [role=tablist] button, #side button[role=tab] { background: GROUND !important; color: TEXT !important; border: var(--dot,2px) solid TEXT !important; }
+#side button[role=tab]:is([aria-selected=true], [aria-pressed=true]) { background: TEXT !important; }
+#side button[role=tab]:is([aria-selected=true], [aria-pressed=true]) * { color: GROUND !important; }
+/* what is said stands on paper: theirs plain, one's own on a tinted sheet with a shadow */
+#main [desk-c=wall] { background-image: none !important; opacity: 0 !important; }
+#main [role=row] { border: 0 !important; background: none !important; }
+[desk-c=in] { background: GROUND !important; border: var(--dot,2px) solid QUIET !important; }
+[desk-c=out] { background: LIFT !important; border: var(--dot,2px) solid TEXT !important; box-shadow: var(--dot,2px) var(--dot,2px) 0 TEXT !important; }
+[data-icon*=tail] { display: none !important; }
+/* its name, in our letters */
+[desk-c=word] svg { display: none !important; }
+[desk-c=word]::after { content: "WhatsApp"; font: 400 calc(var(--dot,2px) * 9) desk3, PaperDesk !important; color: TOP; }

@@ -152,7 +152,7 @@ pub struct Web {
     pub search: String,
     /// percent
     pub zoom: i64,
-    /// theme: pages in the desktop's colours; own: as they are
+    /// desk: pages in the desktop's design; theme: only in its colours; own: as they are
     pub look: String,
     /// what follows one about and what is for sale
     pub ads: bool,
@@ -395,7 +395,7 @@ impl Default for Config {
                 start: "https://duckduckgo.com".into(),
                 search: "https://duckduckgo.com/?q=".into(),
                 zoom: 100,
-                look: "theme".into(),
+                look: "desk".into(),
                 ads: false,
                 sound: true,
                 program: "".into(),

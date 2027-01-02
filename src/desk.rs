@@ -64,13 +64,23 @@ pub struct Win {
     pub squeezed: Option<(Place, Place)>,
     /// since when it is seen as it is
     pub since: Instant,
-    /// so many steps larger or smaller than all else
+    /// percent: larger or smaller than all else; and where that lies, in the terminal's pixels
+    pub at: std::cell::Cell<(i32, i32)>,
     pub lens: i32,
 }
 impl Win {
-    /// How many of the terminal's pixels one of ours is in there.
-    pub fn p(&self, g: &Geo) -> i32 {
-        if g.pixels && !matches!(self.inside, Inside::Shell(_) | Inside::Web(_)) { (g.p + self.lens).clamp(1, 8) } else { g.p }
+    /// How large what is in there is drawn, in percent. Shells and pages see to that themselves.
+    pub fn size(&self) -> i32 {
+        if matches!(self.inside, Inside::Shell(_) | Inside::Web(_)) { 100 } else { self.lens }
+    }
+    /// A place in the terminal's pixels, from the corner of the screen, in this window's own.
+    fn mine(&self, g: &Geo, p: (i32, i32)) -> (i32, i32) {
+        let (z, r) = (if g.pixels { self.size() } else { 100 }, self.at.get());
+        if z == 100 {
+            return (p.0 / g.p, p.1 / g.p);
+        }
+        let k = g.p as f32 * z as f32 / 100.;
+        (((p.0 - r.0) as f32 / k) as i32, ((p.1 - r.1) as f32 / k) as i32)
     }
     pub fn place(&self) -> (i32, i32, i32, i32) {
         (self.x, self.y, self.w, self.h)
@@ -770,8 +780,7 @@ impl Desk {
     }
     fn app_drag(&mut self, id: u64, n: usize, p: (i32, i32), done: bool) {
         let Some(i) = self.index(id) else { return };
-        let q = self.wins[i].p(&self.geo);
-        let at = (p.0 / q, p.1 / q);
+        let at = self.wins[i].mine(&self.geo, p);
         if let Inside::App(a) = &mut self.wins[i].inside {
             let r = a.drag(n, at, done);
             self.said(i, r);
@@ -784,11 +793,11 @@ impl Desk {
     /// A slider in the settings goes to where the hand is.
     fn slide_to(&mut self, id: u64, r: usize, x: i32, w: i32, p: (i32, i32)) {
         let Some(Inside::Settings { tab, .. }) = self.index(id).map(|i| &self.wins[i].inside) else { return };
-        let q = self.index(id).map_or(self.geo.p, |i| self.wins[i].p(&self.geo));
+        let at = self.index(id).map_or(0, |i| self.wins[i].mine(&self.geo, p).0);
         let rows = settings::rows(*tab, &self.store);
         let Some(row) = rows.get(r) else { return };
         let settings::Kind::Choice(c) = &row.kind else { return };
-        let t = ((p.0 as f32 / q as f32 - x as f32) / w.max(1) as f32).clamp(0., 1.);
+        let t = ((at as f32 - x as f32) / w.max(1) as f32).clamp(0., 1.);
         let v = c[(t * (c.len() - 1) as f32).round() as usize].0.clone();
         if self.store.get(&row.path) != Some(&v) {
             self.store.set(&row.path, v);
@@ -2773,9 +2782,10 @@ impl Desk {
                     self.hops.push((icon.clone(), Instant::now()));
                 }
                 let shell = matches!(inside, Inside::Shell(_));
-                let lens = self.lenses.get(&icon_of).copied().unwrap_or(0);
+                let lens = self.lenses.get(&icon_of).copied().unwrap_or(100);
                 self.wins.push(Win {
                     lens,
+                    at: Default::default(),
                     id,
                     name,
                     icon,
@@ -3031,15 +3041,12 @@ impl Desk {
             }
             _ if !self.geo.pixels => self.tell("Only where pictures can be shown"),
             _ => {
-                // the least is half as large, the most three times
-                let p = self.geo.p;
                 let w = &mut self.wins[i];
-                let now = w.p(&self.geo);
-                let to = match how { "larger" => now + 1, "smaller" => now - 1, _ => p }.clamp((p / 2).max(1), (p * 3).min(8));
-                w.lens = to - p;
+                let to = match how { "larger" => w.lens + 10, "smaller" => w.lens - 10, _ => 100 }.clamp(50, 300);
+                w.lens = to;
                 let name = w.icon.clone();
-                self.lenses.insert(name, to - p);
-                self.tell(format!("Size {}%", to * 100 / p));
+                self.lenses.insert(name, to);
+                self.tell(format!("Size {to}%"));
             }
         }
     }
@@ -4886,9 +4893,8 @@ impl Desk {
                 let twice = self.tap.2 == 100 + n as u32 && self.tap.0.elapsed().as_millis() < 450;
                 self.tap = (Instant::now(), p, if twice { 1 } else { 100 + n as u32 });
                 if let Some(i) = i {
-                    let q = self.wins[i].p(&g);
+                    let at = self.wins[i].mine(&g, p);
                     if let Inside::App(a) = &mut self.wins[i].inside {
-                        let at = (p.0 / q, p.1 / q);
                         if b & 3 != 2 {
                             self.held = Some(Held::App(id, n));
                         }
@@ -5649,10 +5655,10 @@ impl Desk {
             self.panel_since = Instant::now();
         }
         self.dirty = false;
-        let (paper, own) = (self.store.config.paper(), self.store.config.web.look == "own");
+        let (paper, own, full, p) = (self.store.config.paper(), self.store.config.web.look == "own", self.store.config.web.look == "desk", self.geo.p);
         let lively = self.lively();
         if let Some(b) = &mut self.browser {
-            b.dress(web::Look { paper, pal: self.goal.0, own, lively }, Self::pages(&mut self.wins));
+            b.dress(web::Look { paper, pal: self.goal.0, own, full, p, lively }, Self::pages(&mut self.wins));
         }
         self.fit_pages();
         let pushed = matches!(self.held, Some(Held::Move { .. })) && self.browser.is_some();

@@ -52,7 +52,7 @@ ssh -t my-pi desk
 | Alt+Shift+arrows | full, left half, right half, side by side |
 | Alt+X, Alt+Z | tiles, focus: only this window |
 | Alt+I, Alt+, | control center, settings |
-| Alt+=, Alt+-, Alt+0 | everything in this window larger, smaller, as it was: text in a shell, a page, any app; also Ctrl and scroll |
+| Alt+=, Alt+-, Alt+0 | everything in this window a tenth larger, a tenth smaller, as it was: text in a shell, a page, any app; also Ctrl and scroll |
 | Alt+1 to 4 | spaces |
 | Alt+Q | leave; it keeps running |
 
@@ -189,6 +189,11 @@ unit = "c"
 The web windows are a real browser without a screen of its own: the Firefox of the machine, or a Chromium or Chrome where
 there is no Firefox. It keeps its own profile in `~/.local/share/paperdesk`, apart from your usual one. Without either,
 pages come as text.
+
+Pages wear the design of the desktop: letters that lie exactly on the dots of the screen, so nothing is blurred, headings
+in the desktop's own letters, square buttons and fields, and its colors. Photos stay as they are. Settings, Web, Design
+has two other ways: "Only the colors" and "Normal", a page as it was made. WhatsApp is its real page too, drawn like the
+apps of the desktop.
 
 Firefox takes extensions. Write their names, as they stand in the address at addons.mozilla.org, in Settings, Web,
 Extensions, or in the config, and open the next web window after all others are closed:

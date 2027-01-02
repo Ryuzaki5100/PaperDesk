@@ -35,6 +35,8 @@ pub struct Pen<'a> {
     pub d: &'a Desk,
     /// for the icons; none: they are simple ones
     paints: Option<crate::icons::Paints>,
+    /// in a window that is larger or smaller than all else: where it lies, and how large its pixels are
+    lens: Option<(i32, i32, f32)>,
 }
 
 /// The first character inside a window.
@@ -116,6 +118,11 @@ pub fn page(w: &Win, g: &Geo, alone: bool) -> R {
 pub const TOOLS: i32 = 18;
 
 impl Pen<'_> {
+    /// Where the pointer is, in the pixels that are drawn with.
+    pub fn hand(&self) -> (i32, i32) {
+        let p = self.d.pointer;
+        self.lens.map_or((p.0 / self.g.p, p.1 / self.g.p), |(x, y, k)| (((p.0 - x) as f32 / k) as i32, ((p.1 - y) as f32 / k) as i32))
+    }
     // what the small programs use
     pub fn quiet(&self) -> u8 {
         if self.paper { QUIET } else { TEXT }
@@ -530,60 +537,102 @@ impl Pen<'_> {
     }
 }
 
-/// Draws what is in a window with pixels of its own size, `q` of the terminal's for each: larger or smaller than all else,
-/// and as sharp. It is laid on a sheet of its own, which is then a picture here.
-fn scaled(p: &mut Pen, q: i32, r: R, glass: bool, f: impl FnOnce(&mut Pen, R)) {
-    let g = p.g;
-    if q == g.p || p.c.plain() || r.2 <= 0 || r.3 <= 0 {
+/// Draws what is in a window larger or smaller than all else, in percent. It is laid on a sheet of its own, with so many
+/// of the terminal's pixels for each of ours that it is the nearest size above; that sheet then becomes a picture here,
+/// each of its pixels as sharp as it was: only where an edge falls between two of the terminal's do they share it.
+fn scaled(p: &mut Pen, w: &Win, r: R, glass: bool, f: impl FnOnce(&mut Pen, R)) {
+    let (g, z) = (p.g, w.size());
+    w.at.set((r.0 * g.p, r.1 * g.p));
+    if z == 100 || p.c.plain() || r.2 <= 0 || r.3 <= 0 {
         return f(p, r);
     }
-    let (w, h) = (g.cols * g.cw / q, g.rows * g.ch / q);
-    let (x0, y0) = ((r.0 * g.p + q - 1).div_euclid(q), (r.1 * g.p + q - 1).div_euclid(q));
-    let inner = (x0, y0, ((r.0 + r.2) * g.p).div_euclid(q) - x0, ((r.1 + r.3) * g.p).div_euclid(q) - y0);
-    let mut c = Canvas::new(w, h, None);
+    // the sheet's pixels: so large in the terminal's, and so large while it is painted
+    let k = g.p as f32 * z as f32 / 100.;
+    let q = (k.ceil() as i32).max(1);
+    // what stands out over the left or the top edge is not seen anyway
+    let all = (r.0 * g.p, r.1 * g.p, r.2 * g.p, r.3 * g.p);
+    let inner = (0, 0, (all.2 as f32 / k) as i32, (all.3 as f32 / k) as i32);
+    let mut c = Canvas::new(inner.2 + 1, inner.3 + 1, None);
     c.still = p.c.still;
     c.a.fill(GROUND);
     if glass {
         c.solid = vec![false; c.a.len()];
     }
     let (c, hits) = (std::mem::replace(&mut p.c, c), std::mem::take(&mut p.hits));
-    p.g.p = q;
+    (p.g.p, p.lens) = (q, Some((all.0, all.1, k)));
     f(p, inner);
-    p.g = g;
+    (p.g, p.lens) = (g, None);
     let (sheet, new) = (std::mem::replace(&mut p.c, c), std::mem::replace(&mut p.hits, hits));
     // what can be clicked lies in our own pixels again
+    let back = |v: i32, from: i32| (v as f32 * k / g.p as f32).round() as i32 + from;
     p.hits.extend(new.into_iter().map(|h| {
-        let (a, b) = ((h.r.0 * q).div_euclid(g.p), (h.r.1 * q).div_euclid(g.p));
-        let (c, d) = (((h.r.0 + h.r.2) * q + g.p - 1).div_euclid(g.p), ((h.r.1 + h.r.3) * q + g.p - 1).div_euclid(g.p));
+        let (a, b, c, d) = (back(h.r.0, r.0), back(h.r.1, r.1), back(h.r.0 + h.r.2, r.0), back(h.r.1 + h.r.3, r.1));
         Hit { r: (a, b, c - a, d - b), ..h }
     }));
-    // a window on its way may stand out over the edge
     let (x, y) = (r.0.max(0), r.1.max(0));
-    let r = (x, y, (r.0 + r.2).min(w * q / g.p).min(p.c.w) - x, (r.1 + r.3).min(h * q / g.p).min(p.c.h) - y);
-    if p.c.still || r.2 <= 0 || r.3 <= 0 {
+    let to = (x, y, (r.0 + r.2).min(p.c.w) - x, (r.1 + r.3).min(p.c.h) - y);
+    if p.c.still || to.2 <= 0 || to.3 <= 0 {
         return;
     }
-    let show = (r.2 * g.p, r.3 * g.p);
+    let show = (to.2 * g.p, to.3 * g.p);
+    let (ox, oy) = (to.0 * g.p - all.0, to.1 * g.p - all.1);
+    // where each of the terminal's pixels lies on the sheet: one or two of its own, and how much of the second
+    let (sw, sh) = (sheet.w * q, sheet.h * q);
+    let by = q as f32 / k;
+    let spots = |from: i32, n: i32, most: i32| -> Vec<(i32, i32, i32)> {
+        (from..from + n).map(|i| {
+            let (a, b) = (i as f32 * by, (i + 1) as f32 * by);
+            let edge = (a / q as f32).floor() as i32 + 1;
+            let edge = (edge * q) as f32;
+            let (one, two) = ((a as i32).min(most - 1), ((b - 0.01) as i32).min(most - 1));
+            // inside one of the sheet's pixels there is nothing to share
+            let part = if edge < b { ((b - edge) / by * 256.) as i32 } else { 0 };
+            (one, two, part)
+        }).collect()
+    };
+    let (xs, ys) = (spots(ox, show.0, sw), spots(oy, show.1, sh));
     let coats = p.under.as_ref().filter(|_| glass).map(|s| (s.r, [GROUND, LIFT, TERM].map(|l| coat(s, l, p))));
-    let mut v = Vec::with_capacity((show.0 * show.1 * 3) as usize);
-    for j in 0..show.1 {
-        let (dy, from) = (r.1 * g.p + j, v.len());
-        sheet.row_into(&mut v, r.0 * g.p, dy, show.0, q, &p.d.pal);
-        let Some((u, coats)) = &coats else { continue };
-        let row = (dy / q * sheet.w) as usize;
-        for i in 0..show.0 {
-            let dx = r.0 * g.p + i;
-            let at = row + (dx / q) as usize;
-            let k = match sheet.a[at] { GROUND => 0, LIFT => 1, TERM => 2, _ => continue };
-            if !sheet.solid[at] {
-                if let Some(c) = coats[k].get(((dy / g.p - u.1) * u.2 + dx / g.p - u.0) as usize) {
-                    let to = from + i as usize * 3;
-                    v[to..to + 3].copy_from_slice(c);
+    let pal = &p.d.pal;
+    let line = |y: i32, j: i32| {
+        // one row of the sheet, as it comes out
+        let mut v = Vec::with_capacity(sw as usize * 3);
+        sheet.row_into(&mut v, 0, y, sw, q, pal);
+        if let Some((u, coats)) = &coats {
+            for (i, at) in sheet.a[(y / q * sheet.w) as usize..][..sheet.w as usize].iter().enumerate() {
+                let n = match *at { GROUND => 0, LIFT => 1, TERM => 2, _ => continue };
+                if !sheet.solid[(y / q * sheet.w) as usize + i] {
+                    let x = to.0 + ((i as f32 * k) as i32 - ox) / g.p;
+                    if let Some(c) = coats[n].get(((to.1 + j / g.p - u.1) * u.2 + x - u.0).max(0) as usize) {
+                        v[i * q as usize * 3..][..q as usize * 3].chunks_exact_mut(3).for_each(|p| p.copy_from_slice(c));
+                    }
                 }
             }
         }
+        v
+    };
+    let mut out = Vec::with_capacity((show.0 * show.1 * 3) as usize);
+    let mut kept: [(i32, Vec<u8>); 2] = [(-1, vec![]), (-1, vec![])];
+    for (j, (a, b, t)) in ys.into_iter().enumerate() {
+        for (slot, y) in [(0, a), (1, if t > 0 { b } else { a })] {
+            if kept[slot].0 != y {
+                kept[slot] = if kept[1 - slot].0 == y { kept[1 - slot].clone() } else { (y, line(y, j as i32)) };
+            }
+        }
+        let (one, two) = (&kept[0].1, &kept[1].1);
+        for (a, b, s) in &xs {
+            let (a, b) = (*a as usize * 3, *b as usize * 3);
+            for n in 0..3 {
+                let up = if *s > 0 { one[a + n] as i32 * (256 - s) + one[b + n] as i32 * s } else { (one[a + n] as i32) << 8 };
+                out.push(if t > 0 {
+                    let low = if *s > 0 { two[a + n] as i32 * (256 - s) + two[b + n] as i32 * s } else { (two[a + n] as i32) << 8 };
+                    ((up * (256 - t) + low * t) >> 16) as u8
+                } else {
+                    (up >> 8) as u8
+                });
+            }
+        }
     }
-    p.c.photo(r, &Photo { w: show.0, h: show.1, rgb: std::sync::Arc::new(v), ..Default::default() }, show);
+    p.c.photo(to, &Photo { w: show.0, h: show.1, rgb: std::sync::Arc::new(out), ..Default::default() }, show);
 }
 
 /// A window by itself, as it is now, and where it stands.
@@ -611,6 +660,7 @@ fn pen(c: Canvas, d: &Desk, glass: u8) -> Pen<'_> {
     let today = crate::days::now().0;
     let paints = (look.icons != "lines" && !c.plain()).then(|| crate::icons::Paints::new(&d.pal, &d.colors, look.icons == "color", (crate::days::civil(today).2, crate::days::weekday(today))));
     Pen {
+        lens: None,
         paints,
         c,
         buf: Buffer::empty(Rect::new(0, 0, g.cols as u16, g.rows as u16)),
@@ -985,15 +1035,15 @@ fn focus(p: &mut Pen, w: &Win) -> Option<Cursor> {
         }
         Inside::Shell(t) => return t.draw(&mut p.buf, 0, 0, p.g.cols, p.g.rows, &p.d.colors),
         Inside::Settings { tab, row, catching } => {
-            scaled(p, w.p(&g), r, false, |p, r| {
+            scaled(p, w, r, false, |p, r| {
                 let ww = r.2.min(340);
                 settings_page(p, w.id, ((r.2 - ww) / 2, 6, ww, r.3 - 12), *tab, *row, *catching, true)
             })
         }
         Inside::Web(t) => web(p, w, t, true),
-        Inside::Files(f) => scaled(p, w.p(&g), (0, 0, r.2, r.3), false, |p, r| folder(p, w.id, f, r, true)),
-        Inside::App(a) => scaled(p, w.p(&g), r, false, |p, r| a.draw(p, w.id, r, true)),
-        Inside::Machine => scaled(p, w.p(&g), r, false, |p, r| machine(p, w, (r.2 / 5, r.3 / 8, r.2 * 3 / 5, r.3 * 3 / 4))),
+        Inside::Files(f) => scaled(p, w, (0, 0, r.2, r.3), false, |p, r| folder(p, w.id, f, r, true)),
+        Inside::App(a) => scaled(p, w, r, false, |p, r| a.draw(p, w.id, r, true)),
+        Inside::Machine => scaled(p, w, r, false, |p, r| machine(p, w, (r.2 / 5, r.3 / 8, r.2 * 3 / 5, r.3 * 3 / 4))),
     }
     None
 }
@@ -1559,11 +1609,11 @@ fn window_in(p: &mut Pen, w: &Win, front: bool) -> Option<Cursor> {
             }
             return k.filter(|_| front);
         }
-        Inside::Settings { tab, row, catching } => scaled(p, w.p(&g), (x + 2, y + bar + 2, ww - 4, h - bar - 4), glass, |p, r| settings_page(p, w.id, r, *tab, *row, *catching, front)),
+        Inside::Settings { tab, row, catching } => scaled(p, w, (x + 2, y + bar + 2, ww - 4, h - bar - 4), glass, |p, r| settings_page(p, w.id, r, *tab, *row, *catching, front)),
         Inside::Web(t) => web(p, w, t, false),
-        Inside::Files(f) => scaled(p, w.p(&g), (x + 1, y + bar + 1, ww - 2, h - bar - 6), glass, |p, r| folder(p, w.id, f, r, front)),
-        Inside::App(a) => scaled(p, w.p(&g), (x + 1, y + bar + 1, ww - 2, h - bar - 6), glass, |p, r| a.draw(p, w.id, r, front)),
-        Inside::Machine => scaled(p, w.p(&g), (x + 9, y + bar + 8, ww - 18, h - bar - 14), glass, |p, r| machine(p, w, r)),
+        Inside::Files(f) => scaled(p, w, (x + 1, y + bar + 1, ww - 2, h - bar - 6), glass, |p, r| folder(p, w.id, f, r, front)),
+        Inside::App(a) => scaled(p, w, (x + 1, y + bar + 1, ww - 2, h - bar - 6), glass, |p, r| a.draw(p, w.id, r, front)),
+        Inside::Machine => scaled(p, w, (x + 9, y + bar + 8, ww - 18, h - bar - 14), glass, |p, r| machine(p, w, r)),
     }
     None
 }
@@ -2728,6 +2778,15 @@ fn settings_page(
             if b - a > 6 && !plain {
                 p.c.field(a, y + 3, b - a, 13, LIFT, LIFT, p.round);
                 p.hit((a, y, b - a, 19), Act::Tab(id, i));
+                // as many of its letters as there is room for
+                let mut at = tx + 5;
+                for c in t.chars() {
+                    let (c, from) = (c.to_string(), at);
+                    at += wide(&format!("{c}a")) - wide("a");
+                    if from >= a + 2 && at <= b - 1 {
+                        p.c.text(from, y + 6, &c, if on { GROUND } else { TEXT });
+                    }
+                }
             }
             tx += ww + 3;
             continue;

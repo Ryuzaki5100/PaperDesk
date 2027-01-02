@@ -191,7 +191,7 @@ impl Screen {
                 };
                 // what the terminal has already comes sharp at no cost
                 let fine = name(false);
-                let can = photo && only && w % 2 == 0 && h % 2 == 0 && !this.known.contains_key(&fine);
+                let can = photo && only && w % 2 == 0 && h % 2 == 0 && !this.known.contains_key(&fine) && !this.few(c, (x0, y0, w, h));
                 all.push(((tx, ty), (x0, y0, w, h), photo, can, fine, name(true)));
             }
             }
@@ -305,6 +305,39 @@ impl Screen {
                 key.add(&f.rgb[((y * f.w + a) * 3) as usize..((y * f.w + b) * 3) as usize]);
             }
         }
+    }
+
+    /// Writing in a few clear colours weighs no more sharp than it does blurred: then it comes sharp at once.
+    fn few(&self, c: &Canvas, (x0, y0, w, h): (i32, i32, i32, i32)) -> bool {
+        let p = self.geo.p;
+        let (mut seen, mut n) = ([[0u8; 3]; 16], 0);
+        for f in &c.photos {
+            let (fx, fy) = (f.x * p, f.y * p);
+            let (a, b) = (x0.max(fx) - fx, (x0 + w).min(fx + f.show.0) - fx);
+            let (up, down) = (y0.max(fy) - fy, (y0 + h).min(fy + f.show.1) - fy);
+            if a >= b || up >= down {
+                continue;
+            }
+            if f.show != (f.w, f.h) {
+                return false;
+            }
+            for y in up..down {
+                let mut last = None;
+                for v in f.rgb[((y * f.w + a) * 3) as usize..((y * f.w + b) * 3) as usize].as_chunks::<3>().0 {
+                    if last == Some(*v) || seen[..n].contains(v) {
+                        last = Some(*v);
+                        continue;
+                    }
+                    if n == seen.len() {
+                        return false;
+                    }
+                    seen[n] = *v;
+                    n += 1;
+                    last = Some(*v);
+                }
+            }
+        }
+        true
     }
 
     /// Without pictures: every character shows four fields in two colours, each colour the mean of what lies there, so
