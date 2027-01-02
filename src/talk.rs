@@ -812,6 +812,9 @@ impl App for Talk {
             _ => self.put(&t.replace("\r\n", "\n").replace('\r', "\n")),
         }
     }
+    fn glides(&self) -> bool {
+        true
+    }
     fn wheel(&mut self, down: bool) {
         self.page.roll.by(if down { 44 } else { -44 });
     }

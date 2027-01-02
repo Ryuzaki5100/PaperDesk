@@ -474,6 +474,9 @@ impl App for Colors {
     fn drag(&mut self, n: usize, at: (i32, i32), done: bool) -> Reply {
         if matches!(n, 1 | 2) { self.pick(n, at, done) } else { None }
     }
+    fn glides(&self) -> bool {
+        true
+    }
     fn wheel(&mut self, down: bool) {
         self.roll.by(if down { 3 * ROW } else { -3 * ROW });
     }

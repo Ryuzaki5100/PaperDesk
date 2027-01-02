@@ -335,7 +335,7 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
             ]
         }
         6 => {
-            let mut v = vec![pick(
+            let mut v = vec![number("keys.scroll", "Scroll speed", "mouse and fingers, in percent", &[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 125, 150, 175, 200, 250, 300, 400]), pick(
                 "keys.main",
                 "Main key",
                 "what \"main\" below means",

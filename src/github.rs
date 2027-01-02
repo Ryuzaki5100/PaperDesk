@@ -1355,6 +1355,9 @@ impl App for GitHub {
             _ => None,
         }
     }
+    fn glides(&self) -> bool {
+        true
+    }
     fn wheel(&mut self, down: bool) {
         if let Some(p) = &self.way[self.now].page {
             p.roll.by(if down { 48 } else { -48 });

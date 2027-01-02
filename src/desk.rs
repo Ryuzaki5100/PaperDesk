@@ -369,6 +369,8 @@ pub struct Desk {
     soft: Option<Instant>, // since when pages change so fast that half as fine will do
     painted: Instant,
     wheeled: Instant,
+    /// what is left of a turn of the wheel that was no whole step, in hundredths; and which way
+    rest: (i64, u32),
     pub focus: Option<u64>, // the window that has the whole screen
     pub near: bool,         // the pointer is where a hidden dock comes out
     pub host: String,
@@ -506,6 +508,7 @@ impl Desk {
             web_turn: Default::default(),
             painted: Instant::now(),
             wheeled: Instant::now(),
+            rest: (0, 0),
             focus: None,
             near: false,
             host: host(),
@@ -4345,10 +4348,31 @@ impl Desk {
             p.1.div_euclid(self.geo.ch) - y,
         )
     }
+    /// How many whole steps this turn of the wheel makes, if it makes `each` at the usual speed.
+    fn steps(&mut self, b: u32, each: i64) -> i64 {
+        if self.rest.1 != b & 3 {
+            self.rest = (0, b & 3);
+        }
+        let all = self.rest.0 + each * self.store.config.keys.scroll.clamp(1, 1000);
+        self.rest.0 = all % 100;
+        all / 100
+    }
     fn to_shell(&mut self, id: u64, b: u32, p: (i32, i32), down: bool) {
         let (x, y) = self.cell_in(id, p);
-        let wheel = self.store.config.shell.wheel;
         let Some(i) = self.index(id) else { return };
+        // a shell scrolls by lines, a page and a program by steps
+        let (mut wheel, mut times) = (0, 1);
+        if b & 64 != 0 {
+            if matches!(&self.wins[i].inside, Inside::Shell(t) if !t.rolls(b)) {
+                wheel = self.steps(b, self.store.config.shell.wheel);
+                times = wheel.min(1);
+            } else {
+                times = self.steps(b, 1);
+            }
+            if times == 0 {
+                return;
+            }
+        }
         if let (Inside::Web(page), Some(br)) = (&mut self.wins[i].inside, &mut self.browser) {
             let k = b & (64 | 32) == 0;
             if k && down {
@@ -4369,13 +4393,13 @@ impl Desk {
             let (x, y, ..) = crate::draw::page(w, &self.geo, self.focus == Some(id));
             let at = (p.0 - x * self.geo.p, p.1 - y * self.geo.p);
             if let Inside::Web(page) = &mut self.wins[i].inside {
-                br.mouse(page, b, at, down, self.tap.2);
+                (0..times).for_each(|_| br.mouse(page, b, at, down, self.tap.2));
                 self.dirty |= b & 64 != 0;
             }
             return;
         }
         if let Inside::Shell(t) = &mut self.wins[i].inside {
-            let got = t.mouse(b, x, y, down, wheel);
+            let got = (0..times).filter_map(|_| t.mouse(b, x, y, down, wheel)).last();
             self.written |= b & 64 != 0 || t.selecting() || got.is_some();
             self.dirty |= self.written && (!self.geo.pixels || t.size != 100);
             if let Some(t) = got.filter(|_| self.store.config.shell.copy) {
@@ -4415,29 +4439,47 @@ impl Desk {
                     return self.size(i, if b & 1 == 0 { "larger" } else { "smaller" });
                 }
             }
+            if let Some(Act::Inside(id)) = act {
+                if self.index(id).is_some_and(|i| !matches!(self.wins[i].inside, Inside::Files(_))) {
+                    return self.to_shell(id, b, p, down);
+                }
+            }
+            let glides = matches!(act, Some(Act::App(id, _)) if self.index(id).is_some_and(|i| matches!(&self.wins[i].inside, Inside::App(a) if a.glides())));
+            let speed = self.store.config.keys.scroll.clamp(1, 1000) as f32 / 100.;
+            let n = if glides { 1 } else { self.steps(b, 1) };
+            let way = if b & 1 == 0 { Code::Up } else { Code::Down };
+            if n == 0 {
+                return;
+            }
             match act {
                 Some(Act::App(id, _)) => {
                     if let Some(Inside::App(a)) = self.index(id).map(|i| &mut self.wins[i].inside) {
-                        a.wheel(b & 1 == 1);
+                        if glides {
+                            crate::kit::at_speed(speed, || a.wheel(b & 1 == 1));
+                        } else {
+                            (0..n).for_each(|_| a.wheel(b & 1 == 1));
+                        }
                         self.hand = Instant::now();
                         self.said(self.index(id).unwrap_or(0), None);
                     }
                 }
                 Some(Act::Inside(id)) if self.index(id).is_some_and(|i| matches!(self.wins[i].inside, Inside::Files(_))) => {
                     let i = self.index(id).unwrap_or(0);
-                    self.files_key(i, if b & 1 == 0 { Code::Up } else { Code::Down }, 0);
+                    (0..n).for_each(|_| self.files_key(i, way, 0));
                 }
-                Some(Act::Inside(id)) => self.to_shell(id, b, p, down),
                 Some(Act::Tab(id, _) | Act::Row(id, _) | Act::Step(id, ..)) => {
                     if let Some(i) = self.index(id) {
-                        let k = if b & 1 == 0 { Code::Up } else { Code::Down };
-                        if matches!(self.wins[i].inside, Inside::Files(_)) {
-                            return self.files_key(i, k, 0);
+                        let files = matches!(self.wins[i].inside, Inside::Files(_));
+                        for _ in 0..n {
+                            if files {
+                                self.files_key(i, way, 0);
+                            } else {
+                                self.settings_key(i, way, 0);
+                            }
                         }
-                        self.settings_key(i, if b & 1 == 0 { Code::Up } else { Code::Down }, 0);
                     }
                 }
-                Some(Act::Found(_)) => self.key(if b & 1 == 0 { Code::Up } else { Code::Down }, 0),
+                Some(Act::Found(_)) => (0..n).for_each(|_| self.key(way, 0)),
                 _ => {}
             }
             return;

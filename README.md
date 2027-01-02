@@ -124,6 +124,9 @@ Raspberry Pi turn off the power saving of the Wi-Fi (`wifi.powersave=2` in Netwo
 }
 ```
 
+How far everything scrolls for a turn of the wheel or a move of two fingers: Settings, Keys, "Scroll speed", from 10 to 400
+percent (`settings.keys.scroll = 60;`). It holds in every window, and in the programs in a shell that listen to the wheel.
+
 What you change inside the desktop is kept in `~/.config/paperdesk/settings.toml` on that machine and goes before what
 Nix says. `desk export` writes it as Nix, to copy into your own configuration.
 

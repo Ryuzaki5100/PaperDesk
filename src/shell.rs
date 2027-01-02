@@ -347,6 +347,10 @@ impl Shell {
         }
     }
 
+    /// Does the program in it want to hear of the wheel itself?
+    pub fn rolls(&self, b: u32) -> bool {
+        self.term.mode().intersects(TermMode::MOUSE_MODE) && b & 4 == 0 && !self.selecting
+    }
     /// The mouse at a character of this window. Says what was chosen, when a choice is done.
     pub fn mouse(&mut self, b: u32, x: i32, y: i32, down: bool, wheel: i64) -> Option<String> {
         let mode = *self.term.mode();

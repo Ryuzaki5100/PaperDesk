@@ -138,6 +138,8 @@ pub struct Shell {
 }
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Keys {
+    /// how far everything scrolls for a turn of the wheel or a move of two fingers, in percent
+    pub scroll: i64,
     /// what "main" stands for in the shortcuts
     pub main: String,
     /// a command (see keys.rs) and its keys, "" for none
@@ -382,6 +384,7 @@ impl Default for Config {
                 program: "".into(),
             },
             keys: Keys {
+                scroll: 100,
                 main: "alt".into(),
                 shortcuts: crate::keys::COMMANDS
                     .iter()

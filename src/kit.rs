@@ -140,6 +140,13 @@ pub fn name_of(t: &str) -> String {
 }
 
 // lists that glide ----------------------------------------------------------------------------------------------------
+thread_local!(static SPEED: Cell<f32> = const { Cell::new(1.) });
+/// While this is done, what glides goes so much further or less far.
+pub fn at_speed(v: f32, f: impl FnOnce()) {
+    SPEED.set(v);
+    f();
+    SPEED.set(1.);
+}
 /// How far something is scrolled, in our pixels. It glides there; `draw` says how far it can go.
 pub struct Roll {
     from: Cell<f32>,
@@ -157,7 +164,7 @@ impl Roll {
         (self.from.get() + (self.to.get() - self.from.get()) * t).round() as i32
     }
     pub fn by(&self, d: i32) {
-        self.set(self.to.get() as i32 + d);
+        self.set((self.to.get() + d as f32 * SPEED.get()).round() as i32);
     }
     pub fn set(&self, v: i32) {
         self.from.set(self.now() as f32);

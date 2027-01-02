@@ -47,6 +47,10 @@ pub trait App {
         None
     }
     fn wheel(&mut self, _down: bool) {}
+    /// Does the wheel move a `Roll`? Else it goes in whole steps.
+    fn glides(&self) -> bool {
+        false
+    }
     /// A file that was opened elsewhere and is for this one.
     fn take(&mut self, _p: &Path) {}
     fn paste(&mut self, _t: &str) {}

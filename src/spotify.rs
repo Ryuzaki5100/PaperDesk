@@ -1671,6 +1671,9 @@ impl App for Spotify {
         };
         all.iter().filter(|a| !a.0.is_empty()).map(|a| (a.0.into(), a.1.into(), a.2)).collect()
     }
+    fn glides(&self) -> bool {
+        true
+    }
     fn wheel(&mut self, down: bool) {
         let p = match self.part.get() {
             1 => Some(&self.shelf[self.thin() as usize].0),

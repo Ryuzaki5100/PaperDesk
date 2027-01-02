@@ -65,7 +65,7 @@ key("\0", .2); key("settings\r", .5); check("search opens the settings", has("Wa
 key("\t", .3); check("next page", has("At the edge", .2) or has("Always"))
 key("\x1b[C", .3); check("arrows change a value", 'show = "edge"' in saved())
 key("\x1bw", .3); check("closed by key", gone("Tab page"))
-key("\x1bk", .4); t.wait(.2); key("\x1b[B\r", .2); check("waits for new keys", has("press keys"))
+key("\x1bk", .4); t.wait(.2); key("\x1b[D", .3); check("the wheel has a speed", "scroll = 90" in saved()); key("\x1b[C", .2); key("\x1b[B\x1b[B\r", .2); check("waits for new keys", has("press keys"))
 key("\x1bj", .3); check("the search has new keys", 'search = "alt+j"' in saved())
 key("\x1bw", .2); key("\x1bj", .3); key("date", .3); check("and they work", has("Run date")); key("\x1b", .3)
 
@@ -87,6 +87,17 @@ key("\x1b", .3); key("\x1b", .3)
 
 f = open(HOME + "/config/nix.toml", "w"); f.write('[bar]\ndate = false\n'); f.close()
 time.sleep(2.2); t.wait(.8); check("a change by Nix is taken while it runs", not re.search(r"\d [A-Z][a-z][a-z] ", t.text().split("\n")[0]))
+
+key("\x1b4", .4); key("\x1b\r", .6); key("clear; seq 1000 1400\r", .6)
+def first(): return min(int(n) for n in re.findall(r"\b1[0-4]\d\d\b", t.text()))
+far = {}
+for v in (100, 300, 10):
+    f = open(HOME + "/config/nix.toml", "w"); f.write(f'[bar]\ndate = false\n[keys]\nscroll = {v}\n'); f.close()
+    time.sleep(2.2); t.wait(.3); n = first()
+    for i in range(10): t.down(60, 20, 64)
+    t.wait(.4); far[v] = n - first()
+check(f"a turn of the wheel goes as far as one likes {far}", far == {100: 30, 300: 90, 10: 3})
+key("\x04", .5); key("\x1b1", .4)
 
 key("\x1bq", .6); check("leaving gives the terminal back", t.over)
 check("and it runs on", desk("status").stdout == "running\n")

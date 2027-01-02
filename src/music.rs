@@ -528,6 +528,9 @@ impl App for Music {
         }
         None
     }
+    fn glides(&self) -> bool {
+        true
+    }
     fn wheel(&mut self, down: bool) {
         self.roll.by(if down { 45 } else { -45 });
     }

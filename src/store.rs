@@ -338,6 +338,9 @@ impl App for Shop {
         self.typed.push_str(t.trim());
         self.at = 0;
     }
+    fn glides(&self) -> bool {
+        true
+    }
     fn wheel(&mut self, down: bool) {
         self.roll.by(if down { 46 } else { -46 });
     }

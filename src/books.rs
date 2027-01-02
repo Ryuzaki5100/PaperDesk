@@ -2303,6 +2303,9 @@ impl App for Books {
         }
         None
     }
+    fn glides(&self) -> bool {
+        self.open.as_ref().is_none_or(|o| o.side != Side::None)
+    }
     fn wheel(&mut self, down: bool) {
         match &mut self.open {
             Some(o) if o.side == Side::None => {
