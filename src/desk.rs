@@ -129,6 +129,7 @@ pub enum Act {
     /// the dock beside its icons
     Tray,
 }
+#[derive(Clone)]
 pub struct Hit {
     pub r: (i32, i32, i32, i32), // in the canvas's pixels
     pub act: Act,
@@ -374,6 +375,17 @@ pub struct Desk {
     pub visited: Vec<(String, String)>,
     leaf_tap: ((u64, usize), Instant),
     /// what glides to another place, or has become another thing: from, to, since when, and for how long
+    pub panes: crate::kept::Panes,
+    /// the pages that lie free: their windows, and the number of their picture
+    pub films: Vec<(u64, usize)>,
+    /// one of them has a new picture; and nothing else is new
+    pub paged: bool,
+    pub filmed: bool,
+    /// only the dock or the bar is new, or how fine it all comes
+    pub rim: bool,
+    /// everything up to the windows as it was drawn last, for when only what lies above them changes
+    pub stage: Option<crate::draw::Stage>,
+    pub low: bool,
     pub glides: RefCell<HashMap<u64, (f32, f32, Instant, f32)>>,
     /// how the tiles of each space hang together
     trees: [Option<Node>; 4],
@@ -423,6 +435,13 @@ impl Desk {
             visited: std::fs::read(files::home_data().join("visited.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
             leaf_tap: ((0, 0), Instant::now()),
             wings: Default::default(),
+            panes: Default::default(),
+            films: vec![],
+            paged: false,
+            filmed: false,
+            rim: false,
+            stage: None,
+            low: false,
             glides: Default::default(),
             trees: Default::default(),
             once: None,
@@ -978,7 +997,8 @@ impl Desk {
             new = true;
         }
         let t = self.spot.borrow_mut().trouble.take();
-        if let Some(t) = t {
+        let done = self.spot.borrow_mut().done.take().map(String::from);
+        if let Some(t) = t.or(done) {
             self.tell(t);
         }
         if new {
@@ -1004,6 +1024,10 @@ impl Desk {
             Some(Say::Copy(t)) => {
                 self.copy(&t);
                 self.tell("Copied");
+            }
+            Some(Say::Menu) => {
+                let (p, g) = (self.tap.1, self.geo);
+                self.mode = Mode::File { row: true, at: 0, place: (p.0 / g.p, p.1 / g.p) };
             }
             _ => {}
         }
@@ -1155,7 +1179,8 @@ impl Desk {
             return;
         }
         let Some(b) = &mut self.browser else { return };
-        if matches!(e, Ev::Frame { .. }) {
+        let film = matches!(e, Ev::Frame { .. });
+        if film {
             if self.painted.elapsed().as_millis() < 160 {
                 self.soft = Some(Instant::now());
             }
@@ -1163,6 +1188,7 @@ impl Desk {
         }
         for w in b.heard(e, Self::pages(&mut self.wins)) {
             match w {
+                web::Wish::Draw if film => self.paged = true,
                 web::Wish::Draw => self.dirty = true,
                 web::Wish::Name(id, t) => {
                     if let Some(i) = self.index(id) {
@@ -1229,7 +1255,7 @@ impl Desk {
     }
     /// What the browser plays is fetched from where it plays to.
     fn listen(&self, on: bool) {
-        std::thread::spawn(move || sound::hear(on));
+        std::thread::spawn(move || sound::hear(sound::BROWSER, on));
     }
     /// What a browser says is heard only as long as it is the one in use: the last words of an old one close nothing.
     fn web_ear(&mut self) -> impl Fn(Ev) -> bool + Send + Sync + 'static {
@@ -1969,6 +1995,9 @@ impl Desk {
         if let Some(Inside::Web(p)) = self.front().map(|i| &self.wins[i].inside) {
             return Self::web_menu(p);
         }
+        if let Some((w, Inside::App(a))) = self.front().map(|i| (self.wins[i].id, &self.wins[i].inside)) {
+            return a.menu().into_iter().map(|(name, line, n)| Item { name, line, icon: String::new(), what: Do::Other(w, n) }).collect();
+        }
         let Some(Inside::Files(f)) = self.front().map(|i| &self.wins[i].inside) else { return vec![] };
         let mut v = vec![];
         let mut add = |name: &str, line: &str, what: &'static str| v.push(Item { name: name.into(), line: line.into(), icon: String::new(), what: Do::File(what) });
@@ -2361,11 +2390,17 @@ impl Desk {
         }
         if self.step.due() {
             let on = self.looping();
-            self.dirty |= on || self.looped; // once more at the end, as it was
+            // once more at the end, as it was
+            if matches!(self.over, Some(Act::Dock(_))) && self.only_dock() {
+                self.rim |= on || self.looped;
+            } else {
+                self.dirty |= on || self.looped;
+            }
             self.looped = on;
         }
         if self.blink.due() {
-            self.dirty |= self.loading() || (self.swell > 0. && self.swell_to() == 0.);
+            self.dirty |= self.loading();
+            self.rim |= self.swell > 0. && self.swell_to() == 0.;
             if let Some(b) = &mut self.browser {
                 for (_, p) in Self::pages(&mut self.wins).into_iter().filter(|p| !p.1.back) {
                     b.nudge(p);
@@ -2889,7 +2924,7 @@ impl Desk {
                 }
                 if Self::pages(&mut self.wins).is_empty() {
                     self.browser = None;
-                    std::thread::spawn(|| sound::hear(false));
+                    std::thread::spawn(|| sound::hear(sound::BROWSER, false));
                 }
             }
             self.held = None;
@@ -3177,7 +3212,14 @@ impl Desk {
                 all.iter_mut().for_each(|w| (w.x, w.y) = (-1, -1));
                 self.lay(all);
             }
-            Do::Other(..) => {}
+            Do::Other(w, n) => {
+                if let Some(i) = self.index(w) {
+                    if let Inside::App(a) = &mut self.wins[i].inside {
+                        let r = a.click(n, (0, 0), false);
+                        self.said(i, r);
+                    }
+                }
+            }
             Do::Off(app) => {
                 self.set(&format!("apps.{app}.dock"), false.into());
                 self.tell("It is still in the search, and in the settings of the dock");
@@ -4563,7 +4605,7 @@ impl Desk {
                     }
                 }
                 // the dock follows the pointer
-                self.dirty |= self.store.config.dock.grow > 0 && self.lively() && matches!(act, Some(Act::Dock(_) | Act::Tray));
+                self.rim |= self.store.config.dock.grow > 0 && self.lively() && matches!(act, Some(Act::Dock(_) | Act::Tray));
                 if let (Mode::Menu { open, at }, Some(a)) = (&self.mode, &act) {
                     let new = match a {
                         Act::Item(i) => (*open, *i),
@@ -4600,7 +4642,9 @@ impl Desk {
                 }
                 if act != self.over {
                     let names = |a: &Option<Act>| !matches!(a, None | Some(Act::Nothing | Act::Inside(_) | Act::Title(_) | Act::Edge(..)));
-                    self.dirty |= names(&act) || names(&self.over);
+                    let dock = |a: &Option<Act>| matches!(a, Some(Act::Dock(_) | Act::Tray));
+                    self.rim |= dock(&act) || dock(&self.over);
+                    self.dirty |= names(&act) && !dock(&act) || names(&self.over) && !dock(&self.over);
                     if matches!(act, Some(Act::Dock(_) | Act::Widget(_) | Act::Kind(_) | Act::Control(_) | Act::Item(_) | Act::Found(_) | Act::Close(_) | Act::Hide(_) | Act::Full(_))) {
                         cue(Cue::Tick);
                     }
@@ -5387,26 +5431,55 @@ impl Desk {
 
     /// Something is on its way by itself.
     pub fn moving(&self) -> bool {
+        self.moving_in()
+            || !self.hops.is_empty()
+            || self.press.is_some()
+            || self.dock_spots() != self.spots
+            || (self.swell - self.swell_to()).abs() > 0.
+            || self.soft.is_some_and(|t| t.elapsed().as_millis() >= SHARP)
+    }
+    /// The same, without what happens in the dock alone.
+    fn moving_in(&self) -> bool {
         let young = |t: Instant, ms: f32| motion::part(t, ms) < 1.;
         !self.comes.is_empty()
             || self.turning.is_some()
             || self.glides.borrow().values().any(|g| young(g.2, g.3))
             || self.scenes()
             || !self.ghosts.is_empty()
-            || !self.hops.is_empty()
             || !self.sparks.is_empty()
             || !self.flips.is_empty()
-            || self.press.is_some()
-            || self.dock_spots() != self.spots
+            || self.press.as_ref().is_some_and(|p| !matches!(p.0, Act::Dock(_)))
             || self.slide.is_some()
             || self.lively() && self.mode.panel() != 0 && young(self.panel_since, 420.)
             || self.lively() && self.note.as_ref().is_some_and(|n| young(n.1, motion::PANEL))
-            || (self.swell - self.swell_to()).abs() > 0.
-            || self.soft.is_some_and(|t| t.elapsed().as_millis() >= SHARP)
             || (self.wins.iter().any(|w| w.off != (0, 0))
                 && !matches!(self.held, Some(Held::Move { .. })))
     }
 
+    /// The new pictures of pages take the place of the old ones. Not, if something lies on one of them, or it is of
+    /// another size.
+    fn roll_film(&mut self, low: bool) -> bool {
+        let alone = self.alone();
+        let (films, c) = match &mut self.stage {
+            Some(s) if low => (s.films.clone(), &mut s.c),
+            None if low => return false,
+            _ => (self.films.clone(), &mut self.canvas),
+        };
+        for w in self.wins.iter().enumerate().filter(|(i, w)| alone.map_or(!w.hidden && w.space == self.space, |a| a == *i)).map(|w| w.1) {
+            let Inside::Web(p) = &w.inside else { continue };
+            let Some(f) = p.view() else { return false };
+            let Some(o) = films.iter().find(|f| f.0 == w.id).and_then(|k| c.photos.get_mut(k.1)) else { return false };
+            if (f.w, f.h) != (o.w, o.h) {
+                return false;
+            }
+            (o.rgb, o.quick) = (f.rgb.clone(), f.quick);
+        }
+        true
+    }
+    /// Nothing but the dock moves or is pointed at.
+    fn only_dock(&self) -> bool {
+        matches!(self.mode, Mode::Plain | Mode::Dock { .. }) && self.ring.is_none() && self.front().is_none_or(|i| self.plays(self.wins[i].id).is_none())
+    }
     /// Pages wait to be drawn finely again.
     pub fn soon(&self) -> bool {
         self.soft.is_some()
@@ -5475,8 +5548,15 @@ impl Desk {
             self.turn_colors();
         }
         // only what a shell writes: the pictures stay as they are
-        let still = self.geo.pixels && self.written && !self.dirty && !self.moving() && self.paper.is_some();
-        self.written = false;
+        let calm = self.geo.pixels && !self.dirty && !self.moving_in() && self.paper.is_some();
+        let still = calm && !self.rim && (self.written || self.paged) && !self.moving() && (!self.paged || self.roll_film(false));
+        self.filmed = self.paged && still;
+        // the windows are as they were, and only the dock moves above them
+        self.low = calm && !self.written && self.stage.is_some() && (!self.paged || self.roll_film(true)) && !still;
+        if !still && !self.low || self.written || still && self.paged && !self.roll_film(true) {
+            self.stage = None;
+        }
+        (self.written, self.paged, self.rim) = (false, false, false);
         self.comes.retain(|c| motion::part(c.begun, c.ms()) < 1.);
         self.ghosts.retain(|g| motion::part(g.begun, g.ms()) < 1.);
         self.hops.retain(|h| motion::part(h.1, motion::HOP) < 1.);
@@ -5518,7 +5598,7 @@ impl Desk {
         let t = Instant::now();
         let out = crate::draw::all(self, s, self.soft.is_some());
         crate::pace::took("picture", t);
-        self.canvas.still = false;
+        (self.canvas.still, self.filmed) = (false, false);
         let here = self.here();
         if let Some(b) = &mut self.browser {
             for i in here {

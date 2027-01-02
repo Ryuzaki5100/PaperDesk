@@ -272,14 +272,14 @@ pub fn run() -> io::Result<()> {
         }
         if let Some(g) = &mut guest {
             // what only moves by itself needs no more than the eye sees
-            let early = !desk.dirty && !desk.written && drawn.elapsed() < Duration::from_millis(9);
+            let early = !desk.dirty && !desk.written && !desk.paged && !desk.rim && drawn.elapsed() < Duration::from_millis(9);
             // what was sent in haste is made fine when the way is free
             let finer = g.screen.rough && g.way.out.is_empty();
-            if !early && (desk.dirty || desk.written || desk.moving() || finer) && g.way.free() {
+            if !early && (desk.dirty || desk.written || desk.paged || desk.rim || desk.moving() || finer) && g.way.free() {
                 drawn = Instant::now();
                 let extra = std::mem::take(&mut desk.say);
                 g.screen.budget = g.way.budget();
-                desk.dirty |= finer;
+                desk.rim |= finer;
                 let all = [extra, desk.frame(&mut g.screen)].concat();
                 g.way.out.push_back((Instant::now(), all.len()));
                 if put(&mut g.to, b'O', &all).is_err() {

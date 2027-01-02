@@ -147,6 +147,7 @@ pub fn rows(tab: usize, s: &Store) -> Vec<Row> {
                     "in the theme's colors, its one hue, or simple",
                     &[("theme", "As the theme"), ("color", "Colourful"), ("lines", "Simple")],
                 ),
+                pick("windows.pixels", "Icon pixels", "large ones, as on the first desktops, or fine ones", &[("large", "Large"), ("fine", "Fine")]),
                 yes("windows.icons", "Icon animations", "under the hand they do something"),
                 number(&at("clear"), "See-through", "how clear the glass is, in percent", &[0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100]),
                 yes(&at("shadow"), "Shadows", "under windows"),

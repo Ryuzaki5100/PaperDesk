@@ -24,10 +24,12 @@ pub struct Paints {
     pub today: (i64, i64),
     /// on a light ground what is white needs a line round it
     pub edge: bool,
+    /// in large pixels, as the icons of old
+    pub big: bool,
 }
 impl Paints {
     /// The theme's own colours, a little fuller, as so small a thing needs it; or all out of its one hue.
-    pub fn new(pal: &Palette, s: &Shell, real: bool, today: (i64, i64)) -> Paints {
+    pub fn new(pal: &Palette, s: &Shell, real: bool, big: bool, today: (i64, i64)) -> Paints {
         let full = |c: Rgb| {
             let [h, s, v] = colors::hsv(c);
             colors::rgb([h, (s * 1.45).min(0.86), v.clamp(0.62, 0.95)])
@@ -38,7 +40,7 @@ impl Paints {
         let (low, high) = if dark { (c(GROUND), c(TOP)) } else { (c(TOP), c(GROUND)) };
         let p = Paints {
             red: full(a[1]), orange: full(mix(a[1], a[3], 0.5)), yellow: full(a[3]), green: full(a[2]), cyan: full(a[6]), blue: full(a[4]), violet: full(a[5]),
-            white: mix(high, [255; 3], 0.5), gray: mix(low, high, 0.5), black: mix(low, [0; 3], 0.35), today, edge: !dark,
+            white: mix(high, [255; 3], 0.5), gray: mix(low, high, 0.5), black: mix(low, [0; 3], 0.35), today, edge: !dark, big,
         };
         if real {
             return p;
@@ -48,7 +50,7 @@ impl Paints {
         let one = |t: f32| if t < 0.5 { mix(low, main, t * 2.) } else { mix(main, high, t * 2. - 1.) };
         Paints {
             red: one(0.42), orange: one(0.55), yellow: one(0.74), green: one(0.5), cyan: one(0.62), blue: one(0.46), violet: one(0.38),
-            white: mix(high, main, if dark { 0.22 } else { 0. }), gray: one(0.3), black: mix(low, main, 0.14), today, edge: !dark,
+            white: mix(high, main, if dark { 0.22 } else { 0. }), gray: one(0.3), black: mix(low, main, 0.14), today, edge: !dark, big,
         }
     }
 }
@@ -60,6 +62,8 @@ pub struct Art {
     pub on: Vec<bool>,
     pub fine: Arc<Vec<u8>>,
     pub half: Arc<Vec<u8>>,
+    /// the shades of the ground: whatever lies on it goes first
+    low: Vec<Rgb>,
 }
 type P = (f32, f32);
 impl Art {
@@ -70,6 +74,44 @@ impl Art {
             let (x, y) = (k % N, k / N);
             if on(x, y) && [(1, 0), (-1, 0), (0, 1), (0, -1), (2, 0), (0, 2), (-2, 0), (0, -2)].iter().any(|d| !on(x + d.0, y + d.1)) {
                 self.v[k as usize] = Some(c);
+            }
+        }
+    }
+    /// Drawn in large pixels, as large as the desktop's own: what most of the four points are, a dark line round the whole,
+    /// light falling on it from above. As the icons of old were.
+    fn chunky(&mut self) {
+        let m = N / 2;
+        let mut often: HashMap<Rgb, i32> = HashMap::new();
+        self.v.iter().flatten().for_each(|c| *often.entry(*c).or_default() += 1);
+        self.low.iter().for_each(|c| _ = often.insert(*c, i32::MAX));
+        let cell = |v: &[Option<Rgb>], i: i32, j: i32| -> Option<Rgb> {
+            let four = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(a, b)| v[((j * 2 + b) * N + i * 2 + a) as usize]);
+            if four.iter().flatten().count() < 2 {
+                return None;
+            }
+            let many = |c: &Rgb| four.iter().flatten().filter(|o| *o == c).count();
+            // of what fills half of it the rarest in the picture, so that thin lines stay
+            let of = |c: &Rgb| often.get(c).copied().unwrap_or(0);
+            four.iter().flatten().filter(|c| many(c) > 1).min_by_key(|c| of(c)).or(four.iter().flatten().min_by_key(|c| of(c))).copied()
+        };
+        let c: Vec<Option<Rgb>> = (0..m * m).map(|k| cell(&self.v, k % m, k / m)).collect();
+        let at = |i: i32, j: i32| if i < 0 || j < 0 || i >= m || j >= m { None } else { c[(j * m + i) as usize] };
+        for k in 0..m * m {
+            let (i, j) = (k % m, k / m);
+            let new = at(i, j).map(|c| {
+                let bare = |a: i32, b: i32| at(i + a, j + b).is_none();
+                if bare(-1, 0) || bare(1, 0) || bare(0, -1) || bare(0, 1) {
+                    mix(c, [0; 3], 0.74)
+                } else if bare(0, -2) || bare(-2, 0) {
+                    mix(c, [255; 3], 0.34)
+                } else if bare(0, 2) || bare(2, 0) {
+                    mix(c, [0; 3], 0.26)
+                } else {
+                    c
+                }
+            });
+            for (a, b) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                self.v[((j * 2 + b) * N + i * 2 + a) as usize] = new;
             }
         }
     }
@@ -169,12 +211,13 @@ impl Art {
     /// The tile everything lies on: lighter above, in steps as our pixels make them, with a lit edge.
     fn tile(&mut self, top: Rgb, low: Rgb) {
         let r = (2., 2., 60., 60.);
+        self.low.extend((0..=3).map(|t| mix(top, low, t as f32 / 3.)));
         self.each(|x, y| {
             if !round(r, 14., x, y) {
                 return None;
             }
-            let t = (y - 2.) / 60. * 5.;
-            let t = ((t.floor() + (t.fract() > bayer(x as i32 / 2, y as i32 / 2)) as i32 as f32) / 5.).min(1.);
+            let t = (y - 2.) / 60. * 3.;
+            let t = ((t.floor() + (t.fract() > bayer(x as i32 / 2, y as i32 / 2)) as i32 as f32) / 3.).min(1.);
             let c = mix(top, low, t);
             let edge = !round((4., 4., 56., 56.), 12., x, y);
             Some(if edge && y < 12. { mix(c, [255; 3], 0.3) } else if edge && y > 52. { mix(c, [0; 3], 0.25) } else { c })
@@ -632,6 +675,9 @@ pub fn get(name: &str, step: Option<i32>, p: &Paints) -> Option<Rc<Art>> {
             if p.edge && (name.starts_with("doc") || name == "trash") {
                 a.outline(mix(p.black, p.gray, 0.5));
             }
+            if p.big {
+                a.chunky();
+            }
             Rc::new(a.done())
         })).clone()
     })
@@ -657,7 +703,7 @@ mod tests {
     fn all_are_there_and_move() {
         let (pal, sh) = crate::config::Config::default().palette();
         for real in [false, true] {
-            let p = Paints::new(&pal, &sh, real, (28, 4));
+            let p = Paints::new(&pal, &sh, real, false, (28, 4));
             for n in ALL {
                 let a = paint(n, None, &p).unwrap();
                 assert!(a.v.iter().flatten().count() > 1200, "{n}");
@@ -675,9 +721,12 @@ mod tests {
         let (pal, sh) = c.palette();
         let s = schemes().iter().find(|s| s.0 == "gruvbox-dark-hard").unwrap().2;
         for r in 0..rows {
-            let p = match r { 0..=2 => Paints::new(&pal, &sh, true, (28, 4)), 3 => Paints::new(&pal, &sh, false, (28, 4)), 4 => Paints::new(&worn(&s), &inside(&s), true, (2, 5)), _ => Paints::new(&worn(&s), &inside(&s), false, (2, 5)) };
+            let p = match r { 0..=2 => Paints::new(&pal, &sh, true, false, (28, 4)), 3 => Paints::new(&pal, &sh, false, false, (28, 4)), 4 => Paints::new(&worn(&s), &inside(&s), true, false, (2, 5)), _ => Paints::new(&worn(&s), &inside(&s), false, false, (2, 5)) };
             for (k, n) in ALL.iter().enumerate() {
-                let a = paint(n, [None, Some(3), Some(7), None, None, None][r as usize], &p).unwrap();
+                let mut a = paint(n, [None, Some(3), Some(7), None, None, None][r as usize], &p).unwrap();
+                if std::env::var_os("PAPERDESK_CHUNKY").is_some() {
+                    a.chunky();
+                }
                 for i in 0..N * N {
                     if let Some(c) = a.v[i as usize] {
                         let at = (((r * 66 + i / N) * w + k as i32 * 66 + i % N) * 3) as usize;

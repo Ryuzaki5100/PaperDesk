@@ -71,7 +71,13 @@ sound of web pages.
 
 - **GitHub** uses `gh`: press "Sign in" in the app, or run `gh auth login`.
 - **Spotify** uses `spotify_player` and `librespot` (both come with the Nix package; without it the app fetches them through Nix when it is first opened) and needs a Premium account. Press
-  "Sign in"; Spotify's own page opens twice, in a web window or, on a Mac, in its browser.
+  "Sign in"; Spotify's own page opens twice, in a web window or, on a Mac, in its browser. What you hear comes from
+  Spotify's own web player in a hidden Firefox (on a Raspberry Pi it needs the package `libwidevinecdm0`; `librespot` is
+  only used where that is missing). It is laid out as you know it: your library at the left, Home and the search at the
+  top (it searches while you type; the empty field shows kinds of music), song tables with covers, hearts and albums, and
+  at the bottom the player with shuffle, repeat, lyrics, queue, devices and volume. Click a song to play it from there
+  on; right click it for the queue, your playlists, Liked Songs, its radio, artist, album and link. Narrow windows keep
+  the library as a strip of covers.
 - **WhatsApp** shows a code that your phone reads, as on a computer.
 
 The desktop sees and keeps none of your passwords.
@@ -233,7 +239,7 @@ picture = "~/pictures/sea.jpg"
 ```
 
 One color is enough too. "Colors" in the search opens a window with all themes, and a picker to make one. Icons take the
-theme's colors; Settings, Look, Icons has them colorful or simple.
+theme's colors; Settings, Look, Icons has them colorful or simple, and Settings, Windows, Icon pixels large or fine.
 
 ## Work on it
 

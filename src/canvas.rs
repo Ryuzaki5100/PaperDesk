@@ -208,8 +208,12 @@ impl Canvas {
         }
     }
     fn row(&mut self, x: i32, y: i32, w: i32, l: u8) {
-        for i in x..x + w {
-            self.dot(i, y, l);
+        if self.still || y < 0 || y >= self.h {
+            return;
+        }
+        let (a, b) = (x.clamp(0, self.w), (x + w).clamp(0, self.w));
+        if b > a {
+            self.a[(y * self.w + a) as usize..(y * self.w + b) as usize].fill(l);
         }
     }
     pub fn shade(&mut self, x: i32, y: i32, w: i32, h: i32, l: u8, amount: f32) {
@@ -299,6 +303,38 @@ impl Canvas {
         } else {
             let f = &self.photos[(l - PHOTO) as usize];
             f.at(x - f.x * p, y - f.y * p)
+        }
+    }
+    /// A row of the terminal's pixels: the same as `color` for each of them, only quicker.
+    pub fn row_into(&self, out: &mut Vec<u8>, x0: i32, y: i32, w: i32, p: i32, pal: &Palette) {
+        let row = &self.a[(y / p * self.w) as usize..][..self.w as usize];
+        let (mut x, end) = (x0, x0 + w);
+        while x < end {
+            let l = row[(x / p) as usize];
+            let mut to = (x / p + 1) * p;
+            while to < end && row[(to / p) as usize] == l {
+                to += p;
+            }
+            let to = to.min(end);
+            if l < PHOTO {
+                (x..to).for_each(|_| out.extend_from_slice(&pal[l as usize]));
+            } else {
+                let f = &self.photos[(l - PHOTO) as usize];
+                let (fx, fy) = (f.x * p, y - f.y * p);
+                let fits = x >= fx && fy >= 0 && to - fx <= f.show.0 && fy < f.show.1;
+                if fits && f.show == (f.w, f.h) {
+                    let at = (fy * f.w + x - fx) as usize * 3;
+                    out.extend_from_slice(&f.rgb[at..at + (to - x) as usize * 3]);
+                } else if fits && f.show == (f.w * p, f.h * p) {
+                    for x in x..to {
+                        let at = (fy / p * f.w + (x - fx) / p) as usize * 3;
+                        out.extend_from_slice(&f.rgb[at..at + 3]);
+                    }
+                } else {
+                    (x..to).for_each(|x| out.extend_from_slice(&f.at(x - fx, fy)));
+                }
+            }
+            x = to;
         }
     }
     pub fn plain(&self) -> bool {

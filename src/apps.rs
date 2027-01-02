@@ -26,6 +26,8 @@ pub enum Say {
     /// name and command of a shell
     Shell(String, String),
     Copy(String),
+    /// what `menu` has, where the hand is
+    Menu,
     /// anything else
     Do(Box<dyn FnOnce(&mut crate::desk::Desk)>),
 }
@@ -84,6 +86,10 @@ pub trait App {
     /// Twice: it was clicked with the other button.
     fn other(&mut self, _n: usize, _at: (i32, i32)) -> Reply {
         None
+    }
+    /// What can be done with what was clicked with the other button: name, a word on it, and what `click` gets.
+    fn menu(&self) -> Vec<(String, String, usize)> {
+        vec![]
     }
     fn least(&self) -> (i32, i32) {
         (170, 110)

@@ -61,6 +61,7 @@ pub const TH: i32 = 4;
 const KEEP: usize = 500; // pictures the terminal is asked to remember
 const UNDER: i32 = -1073741825; // under every character that has a ground of its own
 
+#[derive(Clone)]
 pub struct Cursor {
     pub x: i32,
     pub y: i32,
@@ -161,8 +162,13 @@ impl Screen {
         let poor = self.budget < 20_000;
         let mut left = self.budget as f32;
         self.rough = false;
-        let mut all = Vec::with_capacity(self.tiles.len());
-        for ty in (0..rows).step_by(TH as usize) {
+        let t = std::time::Instant::now();
+        // what there is to compare is much, and goes to all of the processor's cores
+        let ys: Vec<i32> = (0..rows).step_by(TH as usize).collect();
+        let this = &*self;
+        let look = &|ys: &[i32]| {
+            let mut all = vec![];
+            for ty in ys.iter().copied() {
             for tx in (0..cols).step_by(TW as usize) {
                 let (x0, y0) = (tx * cw, ty * ch);
                 let (w, h) = (TW.min(cols - tx) * cw, TH.min(rows - ty) * ch);
@@ -176,7 +182,7 @@ impl Screen {
                     key.add(row);
                 }
                 if photo {
-                    self.of_photo(c, (x0, y0, w, h), &mut key);
+                    this.of_photo(c, (x0, y0, w, h), &mut key);
                 }
                 let name = |half: bool| {
                     let mut all = DefaultHasher::new();
@@ -185,10 +191,24 @@ impl Screen {
                 };
                 // what the terminal has already comes sharp at no cost
                 let fine = name(false);
-                let can = photo && only && w % 2 == 0 && h % 2 == 0 && !self.known.contains_key(&fine);
+                let can = photo && only && w % 2 == 0 && h % 2 == 0 && !this.known.contains_key(&fine);
                 all.push(((tx, ty), (x0, y0, w, h), photo, can, fine, name(true)));
             }
-        }
+            }
+            all
+        };
+        let all: Vec<_> = if c.photos.is_empty() {
+            look(&ys)
+        } else {
+            std::thread::scope(|s| {
+                let (first, rest) = ys.split_at(ys.len().div_ceil(4));
+                let rest: Vec<_> = rest.chunks(ys.len().div_ceil(4)).map(|y| s.spawn(move || look(y))).collect();
+                let mut all = look(first);
+                rest.into_iter().for_each(|t| all.extend(t.join().unwrap_or_default()));
+                all
+            })
+        };
+        crate::pace::took("picture: compare", t);
         // a button that lights up, a few letters: that comes sharp at once; only when much moves, speed goes first
         let fresh = all.iter().filter(|t| t.3).count();
         let much = fresh * if poor { 12 } else { 3 } > self.tiles.len();
@@ -365,10 +385,10 @@ struct Job {
     photo: bool,
 }
 /// Tells pictures apart, quickly.
-struct Key(u64);
+pub struct Key(pub u64);
 impl Key {
     #[inline]
-    fn add(&mut self, b: &[u8]) {
+    pub fn add(&mut self, b: &[u8]) {
         let mut it = b.chunks_exact(8);
         for w in &mut it {
             self.one(u64::from_le_bytes(w.try_into().unwrap()));
@@ -376,7 +396,7 @@ impl Key {
         it.remainder().iter().for_each(|b| self.one(*b as u64 + 256));
     }
     #[inline]
-    fn one(&mut self, v: u64) {
+    pub fn one(&mut self, v: u64) {
         self.0 = (self.0.rotate_left(29) ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         self.0 ^= self.0 >> 32;
     }
@@ -419,6 +439,10 @@ fn send(out: &mut Vec<u8>, job: &Job, c: &Canvas, pal: &Palette, lines: bool, p:
         if y > y0 && by == 1 && y % p != 0 && !job.photo && !lines {
             let from = rgb.len() - tw * 3; // the same row of ours once more
             rgb.extend_from_within(from..);
+            continue;
+        }
+        if by == 1 && !dark {
+            c.row_into(&mut rgb, x0, y, w, p, pal);
             continue;
         }
         for x in (x0..x0 + w).step_by(by as usize) {

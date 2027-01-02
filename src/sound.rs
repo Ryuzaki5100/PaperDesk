@@ -523,6 +523,8 @@ pub fn bars(n: usize) -> Vec<f32> {
 }
 
 // what other programs play --------------------------------------------------------------------------------------------
+pub const BROWSER: u32 = 1;
+pub const SPOTIFY: u32 = 2;
 static HEAR: Mutex<Option<Voice>> = Mutex::new(None);
 /// Programs started with this play into our own sink. Only on Linux, where there is such a thing.
 pub fn ours() -> Option<(&'static str, &'static str)> {
@@ -543,11 +545,36 @@ pub fn ours() -> Option<(&'static str, &'static str)> {
     made.then_some(("PULSE_SINK", "paperdesk"))
 }
 /// Whether there are programs that play into it: then it is listened to. May take a moment, so not while drawing.
-pub fn hear(on: bool) {
+pub fn hear(who: u32, on: bool) {
+    static WHO: AtomicU32 = AtomicU32::new(0);
     let Ok(mut h) = HEAR.lock() else { return };
-    if on == h.is_some() {
+    let all = if on { WHO.load(SeqCst) | who } else { WHO.load(SeqCst) & !who };
+    WHO.store(all, SeqCst);
+    let on = all != 0;
+    if on == h.as_ref().is_some_and(|v| !v.s.ended()) {
         return;
     }
+    tap(&mut h, on);
+}
+/// Something plays, and is to be heard: if nothing arrived for a while, it is listened to anew. Asked again and again.
+pub fn mend() {
+    static LAST: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+    let (Ok(mut h), Ok(mut last)) = (HEAR.lock(), LAST.lock()) else { return };
+    let Some(v) = h.as_ref() else { return };
+    let now = v.s.taken.load(SeqCst);
+    // what waits has arrived, whether anybody takes it or not
+    let waits = v.s.ring.lock().is_ok_and(|r| !r.is_empty());
+    match *last {
+        Some((n, t)) if n == now && !waits || v.s.ended() => {
+            if v.s.ended() || t.elapsed() > Duration::from_secs(3) {
+                tap(&mut h, true);
+                *last = None;
+            }
+        }
+        _ => *last = Some((now, Instant::now())),
+    }
+}
+fn tap(h: &mut Option<Voice>, on: bool) {
     *h = None;
     if on && ours().is_some() {
         let mut c = Command::new("pw-record");

@@ -1,10 +1,11 @@
-//! Spotify. The music comes from `librespot`, a loudspeaker for Spotify that lives in the desktop's own mixer, so it is
-//! heard wherever the desktop is heard; what there is and what plays is asked from `spotify_player`, which runs unseen.
+//! Spotify. The music comes from Spotify's own player for web pages (tuner.rs), which plays into the desktop's mixer, so it
+//! is heard wherever the desktop is heard. Where no Firefox can do that, from `librespot`, which Spotify no longer lets
+//! play for many accounts. What there is is asked from `spotify_player`, which runs unseen.
 //! Nobody's password is ever seen here: one signs in on Spotify's own page.
 
 use std::{
     cell::{Cell, RefCell},
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
     process::{Child, Command, Stdio},
     rc::Rc,
@@ -25,9 +26,10 @@ use crate::{
     kit::{self, cache, keep, name_of, on_path, run_for, Later, Pics},
     motion::{out, R},
     music::{dance, hands, hint, record, said},
-    page::{span, Block, Key, Page, GOES},
+    page::{span, Block, Key, Page, ALBUM, GOES, LIKE, MAKER, PLAY},
     sound::{cue, Cue, Voice},
     theme::*,
+    tuner::Tuner,
     viewer::Wake,
 };
 
@@ -42,7 +44,7 @@ fn kept() -> PathBuf {
 }
 /// Its own settings, away from those of somebody who uses the program by itself.
 fn settle() {
-    let t = format!("# Written by PaperDesk.\nclient_port = {PORT}\nenable_streaming = \"Never\"\nenable_notify = false\nenable_media_control = false\nenable_cover_image_cache = false\napp_refresh_duration_in_ms = 1000\nplayback_refresh_duration_in_ms = 4000\n");
+    let t = format!("# Written by PaperDesk.\nclient_port = {PORT}\nenable_streaming = \"Never\"\nenable_notify = false\nenable_media_control = false\nenable_cover_image_cache = false\napp_refresh_duration_in_ms = 5000\nplayback_refresh_duration_in_ms = 0\n");
     let to = home().join("app.toml");
     if std::fs::read_to_string(&to).ok().as_ref() != Some(&t) {
         keep(&to, t.as_bytes());
@@ -56,10 +58,64 @@ fn signed_in() -> bool {
 }
 /// What the program keeps from signing in, renewed by it.
 fn token() -> Option<String> {
+    pass().map(|p| p.0)
+}
+/// And whether it still lets one in.
+fn pass() -> Option<(String, bool)> {
     let all = std::fs::read_dir(kept()).ok()?.flatten().filter(|f| f.file_name().to_string_lossy().ends_with("_token.json"));
     let f = all.max_by_key(|f| f.metadata().and_then(|m| m.modified()).ok())?;
     let v: Value = serde_json::from_slice(&std::fs::read(f.path()).ok()?).ok()?;
-    Some(v["access_token"].as_str()?.to_string())
+    let age = f.metadata().and_then(|m| m.modified()).ok()?.elapsed().map_or(0, |a| a.as_secs());
+    Some((v["access_token"].as_str()?.to_string(), age + 120 < v["expires_in"].as_u64().unwrap_or(3600)))
+}
+fn fresh() -> Option<String> {
+    match pass()? {
+        (t, true) => Some(t),
+        // any question makes the program get a new one
+        _ => {
+            let _ = ask(&["get", "key", "devices"]);
+            token()
+        }
+    }
+}
+/// Asks Spotify itself. What is secret goes in by the back door, not in the list of programs.
+fn api(how: &str, at: &str, body: Option<Value>) -> Result<Value, String> {
+    let t = fresh().ok_or("not signed in")?;
+    let mut c = format!("url = \"https://api.spotify.com/v1/{at}\"\nrequest = \"{how}\"\nheader = \"Authorization: Bearer {t}\"\nheader = \"Content-Type: application/json\"\nwrite-out = \"\\n%{{http_code}}\"\n");
+    if how != "GET" {
+        c += &format!("data = {}\n", json!(body.map_or(String::new(), |b| b.to_string())));
+    }
+    let b = kit::run("curl", &["-sS", "--max-time", "10", "-K", "-"], Some(c.as_bytes()))?;
+    let b = String::from_utf8_lossy(&b);
+    let (b, code) = b.rsplit_once('\n').unwrap_or(("", &b));
+    let v = serde_json::from_str::<Value>(b).unwrap_or(Value::Null);
+    if code.starts_with('2') {
+        Ok(v)
+    } else {
+        Err(v["error"]["message"].as_str().map_or(format!("no answer ({code})"), |m| m.trim_start_matches("Player command failed: ").into()))
+    }
+}
+/// The songs one likes, from Spotify itself: as one answer from the program it is too long, and comes in pieces.
+fn liked() -> Result<Value, String> {
+    let page = |n: usize| api("GET", &format!("me/tracks?limit=50&offset={}", n * 50), None);
+    let first = page(0)?;
+    let pages = (first["total"].as_u64().unwrap_or(0) as usize).div_ceil(50).min(60);
+    let mut all: Vec<Value> = vec![first];
+    // a few at once
+    for from in (1..pages).step_by(4) {
+        let some: Vec<_> = std::thread::scope(|s| {
+            let t: Vec<_> = (from..(from + 4).min(pages)).map(|n| s.spawn(move || page(n).or_else(|_| {
+                std::thread::sleep(Duration::from_secs(1));
+                page(n)
+            }))).collect();
+            t.into_iter().map(|t| t.join().unwrap_or_else(|_| Err(String::new()))).collect()
+        });
+        for p in some {
+            all.push(p?);
+        }
+    }
+    let slim = |t: &Value| json!({ "id": t["id"], "name": t["name"], "duration_ms": t["duration_ms"], "artists": t["artists"].as_array().map(|a| a.iter().map(|a| json!({ "id": a["id"], "name": a["name"] })).collect::<Vec<_>>()), "album": { "id": t["album"]["id"], "name": t["album"]["name"] } });
+    Ok(all.iter().flat_map(|p| p["items"].as_array().map_or(&[][..], |v| v)).map(|i| slim(&i["track"])).collect::<Vec<_>>().into())
 }
 static COMES: AtomicBool = AtomicBool::new(false);
 fn ask(args: &[&str]) -> Result<Value, String> {
@@ -93,7 +149,12 @@ pub struct Now {
     long: f64,
     cover: String,
     mix: bool,
-    again: bool,
+    /// 0 no, 1 the list, 2 this song
+    again: u8,
+    /// out of which list
+    list: String,
+    /// of 100, where it is known
+    loud: Option<u32>,
     /// the loudspeaker it comes from
     on: String,
 }
@@ -114,7 +175,9 @@ fn now_of(v: &Value) -> Option<Now> {
         long: i["duration_ms"].as_f64().unwrap_or(0.) / 1000.,
         cover,
         mix: v["shuffle_state"] == true,
-        again: v["repeat_state"].as_str().is_some_and(|r| r != "off"),
+        again: match v["repeat_state"].as_str() { Some("context") => 1, Some("track") => 2, _ => 0 },
+        list: s(&v["context"]["uri"]),
+        loud: v["device"]["volume_percent"].as_u64().map(|v| v as u32),
         on: s(&v["device"]["name"]),
     })
 }
@@ -127,15 +190,74 @@ enum Order {
     Do(Vec<String>),
     /// this song of that list, and then what comes after it
     From(String, String),
+    /// a list from its beginning, or mixed
+    All(String, bool),
+    /// how, where, and what is said when it is done
+    /// what is heard goes on, here
+    Here,
+    Ask(&'static str, String, &'static str),
 }
 struct Shared {
     now: Mutex<(Option<Now>, Instant, bool)>,
     trouble: Mutex<Option<String>>,
     /// until when somebody wants to know, in seconds since the start
     wanted: AtomicU64,
+    /// the page that plays; the number Spotify knows it by; whether it is the one that plays now
+    tuner: Mutex<Option<Tuner>>,
+    device: Mutex<Option<String>>,
+    ours: AtomicBool,
+    over: AtomicBool,
+    done: Mutex<Option<&'static str>>,
+}
+impl Shared {
+    fn new(n: Instant) -> Shared {
+        Shared { now: Mutex::new((None, n, false)), trouble: Mutex::new(None), wanted: AtomicU64::new(0), tuner: Mutex::new(None), device: Mutex::new(None), ours: AtomicBool::new(false), over: AtomicBool::new(false), done: Mutex::new(None) }
+    }
+    fn wrong(&self, t: String) {
+        if let Ok(mut w) = self.trouble.lock() {
+            *w = Some(t);
+        }
+    }
+    /// What the page says.
+    fn heard(&self, k: &str, v: &str) {
+        match k {
+            "ready" => _ = self.device.lock().map(|mut d| *d = Some(v.into())),
+            "away" => _ = self.device.lock().map(|mut d| *d = None),
+            "wrong" => self.wrong(plainly(v)),
+            "state" => {
+                let n = serde_json::from_str::<Value>(v).ok().and_then(|v| said_by(&v));
+                let was = self.ours.swap(n.is_some(), SeqCst);
+                if n.is_none() && !was {
+                    return;
+                }
+                crate::sound::hear(crate::sound::SPOTIFY, n.as_ref().is_some_and(|n| n.plays));
+                if let Ok(mut g) = self.now.lock() {
+                    *g = (n, Instant::now(), true);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn tell(&self, w: &str) -> bool {
+        self.ours.load(SeqCst) && self.tuner.lock().is_ok_and(|t| t.as_ref().map(|t| t.tell(w)).is_some())
+    }
+    fn close(&self) {
+        let t = self.tuner.lock().ok().and_then(|mut t| t.take());
+        self.ours.store(false, SeqCst);
+        let _ = self.device.lock().map(|mut d| *d = None);
+        if t.is_some() {
+            crate::sound::hear(crate::sound::SPOTIFY, false);
+        }
+    }
+}
+fn said_by(v: &Value) -> Option<Now> {
+    let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+    v.is_object().then(|| Now { id: s("id"), title: s("title"), by: s("by"), plays: v["plays"] == true && v["loads"] != true, at: v["at"].as_f64().unwrap_or(0.), long: v["long"].as_f64().unwrap_or(0.), cover: s("cover"), mix: v["mix"] == true, again: v["again"].as_u64().unwrap_or(0).min(2) as u8, list: s("list"), loud: None, on: NAME.into() })
 }
 pub struct Player {
     pub trouble: Option<String>,
+    /// something was done that cannot be seen
+    pub done: Option<&'static str>,
     wake: Wake,
     to: Option<mpsc::Sender<Order>>,
     shared: Arc<Shared>,
@@ -147,6 +269,8 @@ pub struct Player {
     unseen: Option<Box<dyn portable_pty::Child + Send + Sync>>,
     hold: Option<Box<dyn portable_pty::MasterPty + Send>>,
     tried: Instant,
+    /// of 100
+    loud: u32,
 }
 pub type Spots = Rc<RefCell<Player>>;
 impl Drop for Player {
@@ -155,13 +279,15 @@ impl Drop for Player {
             let _ = c.kill();
             let _ = c.wait();
         }
+        self.shared.over.store(true, SeqCst);
+        self.shared.close();
     }
 }
 impl Player {
     pub fn shared(wake: Wake) -> Spots {
         let n = Instant::now();
         Rc::new(RefCell::new(Player {
-            trouble: None, wake, to: None, shared: Arc::new(Shared { now: Mutex::new((None, n, false)), trouble: Mutex::new(None), wanted: AtomicU64::new(0) }), begun: n, now: None, seen: n, since: n, speaker: None, unseen: None, hold: None, tried: n,
+            trouble: None, wake, to: None, shared: Arc::new(Shared::new(n)), done: None, begun: n, now: None, seen: n, since: n, speaker: None, unseen: None, hold: None, tried: n, loud: 100,
         }))
     }
     pub fn media(&self) -> Option<Media> {
@@ -194,14 +320,32 @@ impl Player {
             "pause" => n.plays = false,
             _ => n.at = 0.,
         }
-        self.say(&["playback", w]);
+        if w == "play" && !self.shared.ours.load(SeqCst) {
+            // without a word about where, it would go on wherever Spotify was heard last
+            self.tell(Order::Here);
+        } else if !self.shared.tell(w) {
+            let how = if matches!(w, "play" | "pause") { "PUT" } else { "POST" };
+            self.tell(Order::Ask(how, format!("me/player/{w}"), ""));
+        }
     }
     pub fn seek(&mut self, to: f64) {
-        let by = ((to - self.place()) * 1000.) as i64;
         if let Some(n) = &mut self.now {
             (n.at, self.seen) = (to, Instant::now());
         }
-        self.say(&["playback", "seek", "--", &by.to_string()]);
+        let ms = (to.max(0.) * 1000.) as i64;
+        if !self.shared.tell(&format!("seek {ms}")) {
+            self.tell(Order::Ask("PUT", format!("me/player/seek?position_ms={ms}"), ""));
+        }
+    }
+    fn volume(&mut self, v: u32, last: bool) {
+        self.loud = v.min(100);
+        if !self.shared.tell(&format!("volume {}", self.loud)) && last {
+            self.tell(Order::Ask("PUT", format!("me/player/volume?volume_percent={}", self.loud), ""));
+        }
+    }
+    /// What is heard: the song, the list it is from, and whether it goes on.
+    fn heard(&self) -> (String, String, bool) {
+        self.now.as_ref().map_or_else(Default::default, |n| (n.id.clone(), n.list.clone(), n.plays))
     }
     /// As long as it runs, every question is answered at once; one that ended is started again.
     fn runs(&mut self) {
@@ -241,7 +385,7 @@ impl Player {
         settle();
         self.shared.wanted.store(self.begun.elapsed().as_secs() + 20, SeqCst);
         // without somebody signed in it would only wait to be found
-        if self.speaker.is_none() && signed_in() {
+        if self.speaker.is_none() && signed_in() && crate::tuner::firefox().is_none() {
             if let Some(p) = on_path("librespot") {
                 let (l, mut c) = (kept(), Command::new(p));
                 // it is found through the account. Were it to call out on the network as well, it would do so in the
@@ -270,6 +414,11 @@ impl Player {
                 self.trouble = t.take();
             }
         }
+        if let Ok(mut t) = self.shared.done.try_lock() {
+            if t.is_some() {
+                self.done = t.take();
+            }
+        }
         let new = match self.shared.now.try_lock() {
             Ok(mut g) if g.2 => {
                 g.2 = false;
@@ -287,19 +436,72 @@ impl Player {
             self.since = Instant::now();
         }
         let change = other || n.as_ref().map(|n| (n.plays, n.mix, n.again)) != self.now.as_ref().map(|n| (n.plays, n.mix, n.again));
+        // elsewhere it is as loud as it is there
+        let there = n.as_ref().filter(|n| n.on != NAME).and_then(|n| n.loud);
+        if let Some(v) = there {
+            self.loud = v;
+        } else if self.now.as_ref().is_some_and(|o| o.on != NAME) {
+            self.loud = 100;
+        }
         (self.now, self.seen) = (n, when);
         change
     }
 }
+/// Starts the page that plays, if there is none, and waits until Spotify knows it.
+fn ready(s: &Arc<Shared>, wake: &Wake, wait: bool) -> Result<String, String> {
+    let alive = s.tuner.lock().is_ok_and(|mut t| t.as_mut().is_some_and(|t| !t.ended()));
+    if !alive {
+        s.close();
+        let f = crate::tuner::firefox().ok_or("This needs Firefox")?;
+        let (h, w) = (Arc::downgrade(s), wake.clone());
+        let t = Tuner::start(&f, &home().join("player"), fresh, Arc::new(move |k, v| {
+            if let Some(s) = h.upgrade() {
+                s.heard(k, v);
+                w();
+            }
+        }));
+        let t = t.map_err(|e| format!("The player does not start: {e}"))?;
+        if s.over.load(SeqCst) {
+            return Err(String::new());
+        }
+        if let Ok(mut to) = s.tuner.lock() {
+            *to = Some(t);
+        }
+    }
+    let begun = Instant::now();
+    loop {
+        if let Some(d) = s.device.lock().ok().and_then(|d| d.clone()) {
+            return Ok(d);
+        }
+        if !wait || s.over.load(SeqCst) {
+            return Err(String::new());
+        }
+        if begun.elapsed().as_secs() > 45 {
+            return Err("The player does not get ready".into());
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+}
 /// Beside everything: does what was ordered, one after the other, and looks what plays.
-fn watch(rx: &mpsc::Receiver<Order>, s: &Shared, wake: &Wake, begun: Instant) {
-    let (mut next, mut first) = (Instant::now(), true);
-    let device = |s: &Shared| {
-        // without a loudspeaker nothing can play: ours, if no other one is chosen
+fn watch(rx: &mpsc::Receiver<Order>, s: &Arc<Shared>, wake: &Wake, begun: Instant) {
+    let (mut next, mut first, mut idle) = (Instant::now(), true, Instant::now());
+    let page = crate::tuner::firefox().is_some();
+    if page {
+        let _ = ready(s, wake, false);
+    }
+    // where it plays: where it plays already, and else here
+    let device = |s: &Arc<Shared>| -> Result<String, String> {
+        if s.now.lock().is_ok_and(|n| n.0.as_ref().is_some_and(|n| n.plays && n.on != NAME)) {
+            return Ok(String::new());
+        }
+        if page {
+            return ready(s, wake, true).map(|d| format!("?device_id={d}"));
+        }
         if s.now.lock().is_ok_and(|n| n.0.is_none()) {
-            let _ = ask(&["connect", "--name", NAME]);
+            ask(&["connect", "--name", NAME])?;
             std::thread::sleep(Duration::from_millis(700));
         }
+        Ok(String::new())
     };
     loop {
         let order = match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
@@ -309,20 +511,37 @@ fn watch(rx: &mpsc::Receiver<Order>, s: &Shared, wake: &Wake, begun: Instant) {
         };
         let r = match &order {
             Order::Look => Ok(Value::Null),
+            Order::Here if page => ready(s, wake, true).and_then(|d| api("PUT", "me/player", Some(json!({ "device_ids": [d], "play": true })))),
+            Order::Here => api("PUT", "me/player/play", None),
             Order::Do(a) => {
-                if a.get(1).is_some_and(|a| a == "start") {
-                    device(s);
-                }
-                ask(&a.iter().map(|s| s.as_str()).collect::<Vec<_>>())
+                let go = if a.get(1).is_some_and(|a| a == "start") {
+                    // it starts where Spotify plays last: that is to be here
+                    device(s).and_then(|d| match d.strip_prefix("?device_id=") {
+                        Some(d) if !s.ours.load(SeqCst) => api("PUT", "me/player", Some(json!({ "device_ids": [d], "play": false }))),
+                        _ => Ok(Value::Null),
+                    })
+                } else {
+                    Ok(Value::Null)
+                };
+                go.and_then(|_| ask(&a.iter().map(|s| s.as_str()).collect::<Vec<_>>()))
             }
-            Order::From(list, song) => {
-                device(s);
-                from(list, song).or_else(|_| ask(&["playback", "start", "track", "--id", song]))
-            }
+            Order::From(list, song) => device(s).and_then(|d| api("PUT", &format!("me/player/play{d}"), Some(from(list, song)))),
+            Order::All(list, mix) => device(s).and_then(|d| {
+                let _ = api("PUT", &format!("me/player/shuffle{}{}state={mix}", d, if d.is_empty() { '?' } else { '&' }), None);
+                api("PUT", &format!("me/player/play{d}"), Some(json!({ "context_uri": list })))
+            }),
+            Order::Ask(how, at, _) => api(how, at, None),
         };
-        if let (Err(e), Ok(mut t)) = (&r, s.trouble.lock()) {
-            *t = Some(plainly(e));
-            wake();
+        match (r, &order) {
+            (Err(e), _) if !e.is_empty() => {
+                s.wrong(plainly(&e));
+                wake();
+            }
+            (Ok(_), Order::Ask(_, _, t)) if !t.is_empty() => {
+                let _ = s.done.lock().map(|mut d| *d = Some(t));
+                wake();
+            }
+            _ => {}
         }
         if !matches!(order, Order::Look) {
             // it takes a moment until Spotify knows it itself
@@ -331,15 +550,31 @@ fn watch(rx: &mpsc::Receiver<Order>, s: &Shared, wake: &Wake, begun: Instant) {
         }
         let wanted = s.wanted.load(SeqCst) > begun.elapsed().as_secs();
         let plays = s.now.lock().is_ok_and(|n| n.0.as_ref().is_some_and(|n| n.plays));
-        if wanted || plays || first {
-            let v = ask(&["get", "key", "playback"]);
+        // the page says by itself what it does: then nobody has to be asked
+        let ours = s.ours.load(SeqCst);
+        if !ours && (wanted || plays || first) {
+            let v = api("GET", "me/player", None);
             if let (Ok(v), Ok(mut g)) = (v, s.now.lock()) {
-                *g = (now_of(&v), Instant::now(), true);
-                drop(g);
-                wake();
+                // unless the page began meanwhile
+                if !s.ours.load(SeqCst) {
+                    *g = (now_of(&v), Instant::now(), true);
+                    drop(g);
+                    wake();
+                }
             }
         }
-        next = Instant::now() + Duration::from_millis(if first { 1200 } else if plays || wanted { 4000 } else { 15_000 });
+        if wanted || plays {
+            idle = Instant::now();
+            if ours && plays {
+                crate::sound::mend();
+            }
+            if page && wanted {
+                let _ = ready(s, wake, false);
+            }
+        } else if idle.elapsed().as_secs() > 300 {
+            s.close();
+        }
+        next = Instant::now() + Duration::from_millis(if ours && plays { 2000 } else if ours { 8000 } else if first { 1200 } else if plays || wanted { 5000 } else { 15_000 });
         first = false;
     }
 }
@@ -347,18 +582,21 @@ fn plainly(e: &str) -> String {
     let l = e.to_lowercase();
     if l.contains("premium") {
         "Spotify lets only Premium accounts do that".into()
+    } else if l.contains("restriction") {
+        "Spotify does not allow that just now".into()
     } else if l.contains("no active device") || l.contains("no device") || l.contains("no playback") {
         "Nothing plays yet: choose a song".into()
     } else {
         format!("Spotify: {}", e.chars().take(70).collect::<String>())
     }
 }
-/// Starts a list at one of its songs. What is secret goes in by the back door, not in the list of programs.
-fn from(list: &str, song: &str) -> Result<Value, String> {
-    let t = token().ok_or("not signed in")?;
-    let body = if list.starts_with("spotify:") { json!({ "context_uri": list, "offset": { "uri": format!("spotify:track:{song}") } }) } else { json!({ "uris": list.split(' ').skip_while(|i| *i != song).take(100).map(|i| format!("spotify:track:{i}")).collect::<Vec<_>>() }) };
-    let c = format!("url = \"https://api.spotify.com/v1/me/player/play\"\nrequest = \"PUT\"\nheader = \"Authorization: Bearer {t}\"\nheader = \"Content-Type: application/json\"\ndata = {}\n", json!(body.to_string()));
-    crate::kit::run("curl", &["-fsS", "--max-time", "10", "-K", "-"], Some(c.as_bytes())).map(|_| Value::Null)
+/// A list from one of its songs on.
+fn from(list: &str, song: &str) -> Value {
+    if list.starts_with("spotify:") {
+        json!({ "context_uri": list, "offset": { "uri": format!("spotify:track:{song}") } })
+    } else {
+        json!({ "uris": list.split(' ').skip_while(|i| *i != song).take(100).map(|i| format!("spotify:track:{i}")).collect::<Vec<_>>() })
+    }
 }
 
 // pages ---------------------------------------------------------------------------------------------------------------
@@ -373,16 +611,25 @@ enum Place {
     Words(String),
     Thing(&'static str, String), // playlist, album, artist
     Find(String),
+    /// before one has searched: kinds of music
+    Browse,
     Speakers,
 }
 #[derive(Clone, PartialEq, Debug)]
 enum Go {
     To(Place),
     Play(&'static str, String, bool),
-    Song(String, String), // out of which list
+    /// out of which list; its album and who made it
+    Song(String, String, String, String),
     Radio(&'static str, String),
     Liked(bool),
     Speaker(String),
+    /// what the library shows
+    Only(usize),
+    /// what else can be done with it
+    Menu(&'static str, String),
+    /// into which list this song is to go
+    Into(String),
 }
 type Made = (Vec<Block>, Vec<Go>);
 fn key(p: &Place) -> String {
@@ -393,17 +640,30 @@ fn fetch(p: &Place) -> Result<Value, String> {
     Ok(match p {
         Place::Home => std::thread::scope(|s| {
             let [a, b, c] = ["user-playlists", "user-saved-albums", "user-top-tracks"].map(|n| s.spawn(move || k(n))).map(|h| h.join().unwrap_or(Err("".into())));
-            a.map(|a| json!({ "lists": a, "albums": b.unwrap_or_default(), "top": c.unwrap_or_default() }))
+            // what was heard last, each album once
+            let last = api("GET", "me/player/recently-played?limit=50", None).unwrap_or_default();
+            let mut seen = std::collections::HashSet::new();
+            let last: Vec<Value> = last["items"].as_array().map_or(&[][..], |v| v).iter().map(|i| i["track"]["album"].clone()).filter(|a| seen.insert(id(a))).collect();
+            a.map(|a| json!({ "lists": a, "albums": b.unwrap_or_default(), "top": c.unwrap_or_default(), "last": last }))
         })?,
-        Place::Liked => k("user-liked-tracks")?,
+        Place::Liked => liked()?,
         Place::Lists => k("user-playlists")?,
         Place::Albums => k("user-saved-albums")?,
         Place::People => k("user-followed-artists")?,
         Place::Next => k("queue")?,
         Place::Speakers => k("devices")?,
         Place::Words(_) => ask(&["lyrics"])?,
-        Place::Thing(t, id) => ask(&["get", "item", t, "--id", id])?,
+        Place::Thing(t, id) => {
+            // now and then something else than the list comes back: then once more, and never an empty page that looks true
+            let once = || ask(&["get", "item", t, "--id", id]).and_then(|v| if inside(&v, t).unwrap_or(&v)["name"].is_string() { Ok(v) } else { Err(v.as_str().unwrap_or("").trim().to_string()) });
+            once().or_else(|_| {
+                std::thread::sleep(Duration::from_millis(1200));
+                once()
+            })
+            .map_err(|e| if e.is_empty() { "it gave no answer, try again".into() } else { e })?
+        }
         Place::Find(t) => ask(&["search", t])?,
+        Place::Browse => api("GET", "browse/categories?limit=40", None)?,
     })
 }
 fn id(v: &Value) -> String {
@@ -419,117 +679,216 @@ fn inside<'a>(v: &'a Value, want: &str) -> Option<&'a Value> {
         _ => None,
     }
 }
+fn secs(t: &Value) -> f64 {
+    t["duration"]["secs"].as_f64().or(t["duration_ms"].as_f64().map(|m| m / 1000.)).unwrap_or(0.)
+}
 fn songs(v: &Value, list: &str, b: &mut Vec<Block>, g: &mut Vec<Go>, most: usize) {
     let all = v.as_array().map_or(&[][..], |v| v);
     let own = if list.is_empty() { all.iter().take(300).map(id).collect::<Vec<_>>().join(" ") } else { list.to_string() };
-    for t in all.iter().take(most) {
+    for (n, t) in all.iter().take(most).enumerate() {
         let al = id(&t["album"]);
-        g.push(Go::Song(own.clone(), id(t)));
-        let long = t["duration"]["secs"].as_f64().or(t["duration_ms"].as_f64().map(|m| m / 1000.)).unwrap_or(0.);
-        b.push(Block::Row { sign: "music", pic: if al.is_empty() { String::new() } else { format!("sp:album/{al}") }, name: st(t, "name"), line: kit::bare(&names(&t["artists"])), right: said(long), go: g.len() - 1 });
+        g.push(Go::Song(own.clone(), id(t), al.clone(), id(&t["artists"][0])));
+        b.push(Block::Song { n: n + 1, id: id(t), pic: if al.is_empty() { String::new() } else { format!("sp:album/{al}") }, name: st(t, "name"), line: kit::bare(&names(&t["artists"])), album: st(&t["album"], "name"), right: said(secs(t)), go: g.len() - 1 });
     }
 }
-fn covers(v: &Value, kind: &'static str, b: &mut Vec<Block>, g: &mut Vec<Go>, most: usize) {
-    let all = v.as_array().map_or(&[][..], |v| v);
-    let c: Vec<_> = all
+/// Things beside each other: picture, name, what is below it.
+fn cards(v: &Value, kind: &'static str, g: &mut Vec<Go>, most: usize) -> Vec<(String, String, String, usize)> {
+    v.as_array()
+        .map_or(&[][..], |v| v)
         .iter()
         .take(most)
         .map(|a| {
             g.push(Go::To(Place::Thing(kind, id(a))));
             let line = match kind {
                 "album" => names(&a["artists"]),
-                "playlist" => a["owner"][0].as_str().unwrap_or("").into(),
-                _ => "artist".into(),
+                "playlist" => a["owner"][0].as_str().map_or(String::new(), |o| format!("By {o}")),
+                _ => "Artist".into(),
             };
             (format!("sp:{kind}/{}", id(a)), st(a, "name"), kit::bare(&line), g.len() - 1)
         })
-        .collect();
+        .collect()
+}
+fn shelf(b: &mut Vec<Block>, g: &mut Vec<Go>, title: &str, v: &Value, kind: &'static str, more: Option<Place>) {
+    let c = cards(v, kind, g, 12);
+    if !c.is_empty() {
+        let n = more.map_or(usize::MAX, |p| {
+            g.push(Go::To(p));
+            g.len() - 1
+        });
+        b.push(Block::More(title.into(), n));
+        b.push(Block::Shelf(c, kind == "artist"));
+    }
+}
+fn covers(v: &Value, kind: &'static str, b: &mut Vec<Block>, g: &mut Vec<Go>, most: usize) {
+    let c = cards(v, kind, g, most);
     if !c.is_empty() {
         b.push(Block::Covers(c));
     }
 }
+/// "108 songs, 5 h 12 min"
+fn how_much(v: &Value, n: usize) -> String {
+    let m = (v.as_array().map_or(0., |a| a.iter().map(secs).sum::<f64>()) / 60.) as u64;
+    format!("{n} songs, {}", if m < 60 { format!("{m} min") } else { format!("{} h {} min", m / 60, m % 60) })
+}
+/// What one has put aside: lists, albums, people, and the songs one likes.
+#[derive(Default)]
+struct Lib {
+    me: String,
+    /// kind, id, name, whose; and whether one can put songs into it
+    all: Vec<(&'static str, String, String, String, bool)>,
+    liked: Rc<std::collections::HashSet<String>>,
+}
+impl Lib {
+    /// First what there is of lists, albums and people, then which songs are liked, which takes longer.
+    /// One question after the other: only one can be asked at a time.
+    fn ask(part: u8) -> Result<Value, String> {
+        let k = |k: &str| ask(&["get", "key", k]);
+        if part == 1 {
+            let v = liked()?;
+            return Ok(json!({ "liked": v.as_array().ok_or("no answer")?.iter().map(id).collect::<Vec<_>>() }));
+        }
+        let short = |v: Value| -> Vec<Value> { v.as_array().map_or(vec![], |a| a.iter().map(|a| json!({ "id": id(a), "name": a["name"], "owner": a["owner"], "artists": a["artists"].as_array().map(|a| a.iter().take(2).map(|a| json!({ "name": a["name"] })).collect::<Vec<_>>()), "collaborative": a["collaborative"] })).collect()) };
+        let me = api("GET", "me", None).map(|v| st(&v, "id")).unwrap_or_default();
+        let lists = k("user-playlists")?;
+        if !lists.is_array() {
+            return Err("no answer".into());
+        }
+        Ok(json!({ "me": me, "lists": short(lists), "albums": short(k("user-saved-albums")?), "people": short(k("user-followed-artists")?) }))
+    }
+    fn read(v: &Value) -> Lib {
+        let me = st(v, "me");
+        let mut all = vec![];
+        for (k, kind) in [("lists", "playlist"), ("albums", "album"), ("people", "artist")] {
+            for a in v[k].as_array().map_or(&[][..], |v| v) {
+                let whose = match kind { "playlist" => a["owner"][0].as_str().unwrap_or("").to_string(), "album" => names(&a["artists"]), _ => String::new() };
+                let mine = kind == "playlist" && (!me.is_empty() && a["owner"][1] == me.as_str() || a["collaborative"] == true);
+                all.push((kind, id(a), st(a, "name"), kit::bare(&whose), mine));
+            }
+        }
+        Lib { me, all, liked: Rc::new(v["liked"].as_array().map_or(&[][..], |v| v).iter().filter_map(|i| i.as_str().map(String::from)).collect()) }
+    }
+    fn write(&self, only: usize, slim: bool) -> Made {
+        let (mut b, mut g) = (vec![], vec![Go::Only(1), Go::Only(2), Go::Only(3), Go::To(Place::Liked)]);
+        if !slim {
+            b.push(Block::Keys([("Lists", 0), ("People", 1), ("Albums", 2)].map(|(t, k)| Key(t.into(), k, only == k + 1)).to_vec()));
+        }
+        if only < 2 {
+            b.push(Block::Row { sign: "", pic: "=heart".into(), name: "Liked Songs".into(), line: if self.liked.is_empty() { "Playlist".into() } else { format!("{} songs", self.liked.len()) }, right: String::new(), go: 3 });
+        }
+        for (kind, i, name, whose, _) in self.all.iter().filter(|a| match only { 0 => true, 1 => a.0 == "playlist", 2 => a.0 == "artist", _ => a.0 == "album" }) {
+            g.push(Go::To(Place::Thing(kind, i.clone())));
+            let t = match *kind { "playlist" => "Playlist", "album" => "Album", _ => "Artist" };
+            b.push(Block::Row { sign: "", pic: format!("sp:{kind}/{i}"), name: name.clone(), line: if whose.is_empty() { t.into() } else { format!("{t} - {whose}") }, right: String::new(), go: g.len() - 1 });
+        }
+        (b, g)
+    }
+}
 fn write(p: &Place, v: &Value) -> Made {
     let (mut b, mut g) = (vec![], vec![]);
-    let title = |b: &mut Vec<Block>, t: &str| b.push(Block::Title(t.into()));
-    let keys = |b: &mut Vec<Block>, g: &mut Vec<Go>, k: Vec<(&str, Go)>| {
-        let k = k.into_iter().map(|(t, go)| {
-            g.push(go);
-            Key(t.into(), g.len() - 1, false)
-        });
-        b.push(Block::Keys(k.collect()));
-    };
     match p {
         Place::Home => {
             let h = (crate::days::now().1 / 60) as u8;
-            title(&mut b, match h { 5..12 => "Good morning", 12..18 => "Good afternoon", _ => "Good evening" });
-            b.push(Block::Gap(4));
-            covers(&v["lists"], "playlist", &mut b, &mut g, 12);
-            title(&mut b, "What you hear most");
-            songs(&v["top"], "", &mut b, &mut g, 12);
-            if v["albums"].as_array().is_some_and(|a| !a.is_empty()) {
-                title(&mut b, "Your albums");
-                b.push(Block::Gap(4));
-                covers(&v["albums"], "album", &mut b, &mut g, 12);
+            b.push(Block::More(match h { 5..12 => "Good morning", 12..18 => "Good afternoon", _ => "Good evening" }.into(), usize::MAX));
+            // what one comes back to: the songs one likes, and the first lists
+            g.push(Go::To(Place::Liked));
+            let mut first = vec![("=heart".to_string(), "Liked Songs".to_string(), "liked".to_string(), 0)];
+            first.extend(cards(&v["lists"], "playlist", &mut g, 7).into_iter().map(|c| (c.0.clone(), c.1, c.0.replace("sp:", "spotify:").replace('/', ":"), c.3)));
+            b.push(Block::Tiles(first));
+            shelf(&mut b, &mut g, "Recently played", &v["last"], "album", None);
+            let all = v["lists"].as_array().cloned().unwrap_or_default();
+            let (by, own): (Vec<Value>, Vec<Value>) = all.into_iter().partition(|l| l["owner"][0] == "Spotify");
+            shelf(&mut b, &mut g, "Made for you", &by.into(), "playlist", None);
+            shelf(&mut b, &mut g, "Your playlists", &own.into(), "playlist", Some(Place::Lists));
+            if v["top"].as_array().is_some_and(|a| !a.is_empty()) {
+                b.push(Block::More("Your top songs".into(), usize::MAX));
+                songs(&v["top"], "", &mut b, &mut g, 6);
             }
+            shelf(&mut b, &mut g, "Your albums", &v["albums"], "album", Some(Place::Albums));
         }
         Place::Liked => {
-            title(&mut b, "Songs you like");
-            keys(&mut b, &mut g, vec![("Play all", Go::Liked(false)), ("Mixed", Go::Liked(true))]);
+            let n = v.as_array().map_or(0, |a| a.len());
+            b.push(Block::Banner { pic: "=heart".into(), kind: "Playlist".into(), name: "Liked Songs".into(), line: how_much(v, n), round: false });
+            g.extend([Go::Liked(false), Go::Liked(true)]);
+            b.push(Block::Deck { list: "liked".into(), go: 0, keys: vec![Key("mix".into(), 1, false)] });
+            b.push(Block::Columns);
             songs(v, "", &mut b, &mut g, 2000);
         }
-        Place::Lists => covers(v, "playlist", &mut b, &mut g, 400),
-        Place::Albums => covers(v, "album", &mut b, &mut g, 400),
-        Place::People => covers(v, "artist", &mut b, &mut g, 400),
+        Place::Lists | Place::Albums | Place::People => {
+            let (t, kind) = match p { Place::Lists => ("Playlists", "playlist"), Place::Albums => ("Albums", "album"), _ => ("Artists", "artist") };
+            b.push(Block::More(t.into(), usize::MAX));
+            covers(v, kind, &mut b, &mut g, 400);
+        }
         Place::Next => {
-            title(&mut b, "What comes next");
+            let now = inside(v, "currently_playing").unwrap_or(&Value::Null);
+            let al = id(&now["album"]);
+            if !al.is_empty() {
+                g.push(Go::To(Place::Thing("album", al.clone())));
+                b.push(Block::Pic { at: format!("sp:album/{al}"), alt: st(now, "name"), go: Some(0) });
+                b.push(Block::Text(vec![span(st(now, "name"), 1)], 0));
+                b.push(Block::Text(vec![span(kit::bare(&names(&now["artists"])), 4)], 0));
+            }
+            b.push(Block::More("Next in queue".into(), usize::MAX));
             songs(inside(v, "queue").unwrap_or(v), "", &mut b, &mut g, 60);
         }
         Place::Speakers => {
-            title(&mut b, "Where it plays");
+            b.push(Block::More("Connect to a device".into(), usize::MAX));
             for d in v.as_array().map_or(&[][..], |v| v) {
                 g.push(Go::Speaker(d["id"].as_str().unwrap_or("").into()));
                 let on = d["is_active"] == true;
                 let name = st(d, "name");
-                let line = if name == NAME { "here, with everything else on this desktop".into() } else { d["type"].as_str().or(d["_type"].as_str()).unwrap_or("").to_string() };
-                b.push(Block::Row { sign: if on { "play" } else { "music" }, pic: String::new(), name, line, right: if on { "on".into() } else { String::new() }, go: g.len() - 1 });
+                let line = if name == NAME { "here, on this desktop".into() } else { d["type"].as_str().or(d["_type"].as_str()).unwrap_or("").to_string() };
+                b.push(Block::Row { sign: if on { "volume" } else { "speaker" }, pic: String::new(), name, line, right: if on { "on".into() } else { String::new() }, go: g.len() - 1 });
             }
         }
         Place::Words(_) => {
             b.push(Block::Gap(6));
             for l in v.as_str().unwrap_or("").lines() {
                 b.push(Block::Text(vec![span(if l.is_empty() { " ".into() } else { kit::bare(l) }, 1)], 0));
-                b.push(Block::Gap(3));
+                b.push(Block::Gap(5));
             }
         }
         Place::Thing(t, i) => {
             let me = inside(v, t).unwrap_or(v);
-            let line = match *t {
-                "album" => format!("{}  {}", names(&me["artists"]), st(me, "release_date").chars().take(4).collect::<String>()),
-                "playlist" => me["owner"][0].as_str().unwrap_or("").into(),
-                _ => "Artist".into(),
-            };
             let all = inside(v, if *t == "artist" { "top_tracks" } else { "tracks" }).unwrap_or(&Value::Null);
-            b.push(Block::Head { pic: format!("sp:{t}/{i}"), name: st(me, "name"), lines: vec![kit::bare(&line), if *t == "artist" { String::new() } else { format!("{} songs", all.as_array().map_or(0, |a| a.len())) }] });
-            keys(&mut b, &mut g, vec![("Play", Go::Play(t, i.clone(), false)), ("Mixed", Go::Play(t, i.clone(), true)), ("Radio", Go::Radio(t, i.clone()))]);
-            b.push(Block::Gap(4));
-            songs(all, &if *t == "artist" { String::new() } else { format!("spotify:{t}:{i}") }, &mut b, &mut g, 2000);
+            let n = all.as_array().map_or(0, |a| a.len());
+            let by = match *t {
+                "album" => format!("{} - {} - ", names(&me["artists"]), st(me, "release_date").chars().take(4).collect::<String>()),
+                "playlist" => me["owner"][0].as_str().map_or(String::new(), |o| format!("{o} - ")),
+                _ => String::new(),
+            };
+            let line = if *t == "artist" { "What people play most".into() } else { kit::bare(&by) + &how_much(all, n) };
+            let kind = match *t { "album" => if n < 4 { "Single" } else { "Album" }, "playlist" => "Playlist", _ => "Artist" };
+            b.push(Block::Banner { pic: format!("sp:{t}/{i}"), kind: kind.into(), name: st(me, "name"), line, round: *t == "artist" });
+            g.extend([Go::Play(t, i.clone(), false), Go::Play(t, i.clone(), true), Go::Radio(t, i.clone()), Go::Menu(t, i.clone())]);
+            b.push(Block::Deck { list: format!("spotify:{t}:{i}"), go: 0, keys: vec![Key("mix".into(), 1, false), Key("Radio".into(), 2, false), Key("dots".into(), 3, false)] });
+            b.push(if *t == "artist" { Block::More("Popular".into(), usize::MAX) } else { Block::Columns });
+            songs(all, &if *t == "artist" { String::new() } else { format!("spotify:{t}:{i}") }, &mut b, &mut g, if *t == "artist" { 10 } else { 2000 });
             if *t == "artist" {
-                title(&mut b, "Albums");
-                b.push(Block::Gap(4));
-                covers(inside(v, "albums").unwrap_or(&Value::Null), "album", &mut b, &mut g, 60);
-                title(&mut b, "Sounds like them");
-                b.push(Block::Gap(4));
-                covers(inside(v, "related_artists").unwrap_or(&Value::Null), "artist", &mut b, &mut g, 20);
+                let albums = inside(v, "albums").unwrap_or(&Value::Null);
+                if albums.as_array().is_some_and(|a| !a.is_empty()) {
+                    b.push(Block::More("Discography".into(), usize::MAX));
+                    covers(albums, "album", &mut b, &mut g, 60);
+                }
+                shelf(&mut b, &mut g, "Fans also like", inside(v, "related_artists").unwrap_or(&Value::Null), "artist", None);
+            }
+        }
+        Place::Browse => {
+            b.push(Block::More("Browse all".into(), usize::MAX));
+            let c: Vec<_> = inside(v, "items").and_then(|v| v.as_array()).map_or(&[][..], |v| v).iter().map(|c| {
+                g.push(Go::To(Place::Find(st(c, "name"))));
+                (String::new(), st(c, "name"), String::new(), g.len() - 1)
+            }).collect();
+            if !c.is_empty() {
+                b.push(Block::Tiles(c));
             }
         }
         Place::Find(_) => {
-            songs(&v["tracks"], "", &mut b, &mut g, 8);
+            if v["tracks"].as_array().is_some_and(|a| !a.is_empty()) {
+                b.push(Block::More("Songs".into(), usize::MAX));
+                songs(&v["tracks"], "", &mut b, &mut g, 6);
+            }
             for (k, t, n) in [("artists", "artist", "Artists"), ("albums", "album", "Albums"), ("playlists", "playlist", "Playlists")] {
-                if v[k].as_array().is_some_and(|a| !a.is_empty()) {
-                    title(&mut b, n);
-                    b.push(Block::Gap(4));
-                    covers(&v[k], t, &mut b, &mut g, 10);
-                }
+                shelf(&mut b, &mut g, n, &v[k], t, None);
             }
         }
     }
@@ -565,6 +924,8 @@ pub struct Spotify {
     way: Vec<Sheet>,
     now: usize,
     text: String,
+    /// what was clicked with the other button
+    aim: Option<Go>,
     pics: Pics,
     tx: mpsc::Sender<Came>,
     rx: mpsc::Receiver<Came>,
@@ -576,6 +937,25 @@ pub struct Spotify {
     born: Instant,
     asked: Instant,
     bar: Cell<(i32, i32)>,
+    loud: Cell<(i32, i32)>,
+    /// how wide the window is, and over which part of it the hand was: 1 the library, 2 what lies at the right
+    wide: Cell<i32>,
+    part: Cell<u8>,
+    lib: Lib,
+    /// the same as it came, and how often it was asked for in vain
+    raw: Value,
+    vain: u8,
+    /// in full, and as a strip with covers alone
+    shelf: [(Page, Vec<Go>); 2],
+    only: usize,
+    slim: bool,
+    coming: Option<Later<Result<Value, String>>>,
+    /// then it is looked at again
+    again: Option<Instant>,
+    /// what lies at the right: what comes next, or where it plays
+    beside: Option<Sheet>,
+    /// letters were written then
+    wrote: Instant,
     words: String,
     there: bool,
     /// its two programs are on their way
@@ -587,10 +967,61 @@ impl Spotify {
         let (tx, rx) = mpsc::channel();
         let n = Instant::now();
         spot.borrow_mut().open();
-        let mut s = Spotify { spot, pics: Pics::new(wake.clone()), wake, way: vec![], now: 0, text: String::new(), tx, rx, door: None, web: None, say: None, born: n, asked: n, bar: Cell::new((0, 1)), words: String::new(), there: helpers(), bring: None, trouble: String::new() };
+        let mut s = Spotify { spot, pics: Pics::new(wake.clone()), wake, way: vec![], now: 0, text: String::new(), aim: None, tx, rx, door: None, web: None, say: None, born: n, asked: n, bar: Cell::new((0, 1)), loud: Cell::new((0, 1)), wide: Cell::new(300), part: Cell::new(0), lib: Lib::default(), raw: json!({}), vain: 0, shelf: std::array::from_fn(|_| (Page::new(vec![]), vec![])), only: 0, slim: false, coming: None, again: None, beside: None, wrote: n, words: String::new(), there: helpers(), bring: None, trouble: String::new() };
         s.get();
         s.go(Place::Home);
+        if let Some(v) = std::fs::read(Self::lib_file()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+            s.lib = Lib::read(&v);
+            s.raw = v;
+        }
+        s.fill();
+        // it changes seldom, and while it is asked for, nothing else is
+        let age = std::fs::metadata(Self::lib_file()).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if s.raw["liked"].is_null() || age.is_none_or(|a| a.as_secs() > 1200) {
+            s.look_up();
+        }
         s
+    }
+    fn lib_file() -> std::path::PathBuf {
+        cache().join("spotify").join("library")
+    }
+    fn look_up(&mut self) {
+        if self.there && signed_in() && self.coming.is_none() {
+            self.coming = Some(Later::start(&self.wake, || Lib::ask(0)));
+        }
+    }
+    /// Writes the library down anew.
+    fn fill(&mut self) {
+        for (k, s) in self.shelf.iter_mut().enumerate() {
+            let (b, g) = self.lib.write(if k == 1 { 0 } else { self.only }, k == 1);
+            s.0.renew(b);
+            s.0.base = LIB;
+            s.1 = g;
+        }
+    }
+    fn like(&mut self, i: &str) {
+        let all = Rc::make_mut(&mut self.lib.liked);
+        let o = if all.remove(i) {
+            Order::Ask("DELETE", format!("me/tracks?ids={i}"), "No longer among your Liked Songs")
+        } else {
+            all.insert(i.into());
+            Order::Ask("PUT", format!("me/tracks?ids={i}"), "Added to Liked Songs")
+        };
+        self.raw["liked"] = all.iter().cloned().collect::<Vec<_>>().into();
+        keep(&Self::lib_file(), self.raw.to_string().as_bytes());
+        self.spot.borrow().tell(o);
+        self.fill();
+    }
+    /// What lies at the right, or, where there is no room for it, a page like the others.
+    fn aside(&mut self, at: Place) {
+        if self.wide.get() < 440 {
+            return if self.way[self.now].at == at { self.now = self.now.saturating_sub(1) } else { self.go(at) };
+        }
+        if self.beside.take().is_some_and(|b| b.at == at) {
+            return;
+        }
+        self.beside = Some(Sheet { at: at.clone(), page: None, go: vec![], trouble: None, fresh: false });
+        self.ask(at, true);
     }
     /// What is missing comes by itself.
     fn get(&mut self) {
@@ -600,6 +1031,9 @@ impl Spotify {
         }
     }
     fn go(&mut self, at: Place) {
+        if !matches!(at, Place::Find(_)) {
+            self.text.clear();
+        }
         self.way.truncate(self.now + 1);
         if self.way.len() > 30 {
             self.way.remove(0);
@@ -618,7 +1052,7 @@ impl Spotify {
             let file = cache().join("spotify").join(name_of(&key(&at)));
             let lasting = !matches!(at, Place::Next | Place::Speakers | Place::Words(_));
             if old && lasting {
-                if let Some(v) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+                if let Some(v) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(|v| !v.is_string() && !v.is_null()) {
                     let _ = tx.send((at.clone(), Ok(write(&at, &v)), false));
                     wake();
                 }
@@ -671,28 +1105,119 @@ impl Spotify {
         self.door = Some((c, pages, second));
         None
     }
+    /// Something out of the menu of the other button.
+    fn choose(&mut self, k: usize) -> Reply {
+        let a = self.aim.take()?;
+        if let Go::Into(song) = &a {
+            let (_, to, name, ..) = self.own().nth(k.checked_sub(50)?)?.clone();
+            self.spot.borrow().say(&["playlist", "edit", "--track-id", song, "add", &to]);
+            self.again = Some(Instant::now() + Duration::from_secs(3));
+            return Some(Say::Tell(format!("Added to {name}")));
+        }
+        let (t, i) = match &a {
+            Go::Song(_, i, ..) => ("track", i.clone()),
+            Go::To(Place::Thing(t, i)) | Go::Menu(t, i) => (*t, i.clone()),
+            Go::To(Place::Liked) => {
+                self.spot.borrow().say(&if k == 39 { vec!["playback", "start", "liked", "--random"] } else { vec!["playback", "start", "liked"] });
+                return None;
+            }
+            _ => return None,
+        };
+        match (k, a) {
+            (35, Go::Song(_, _, al, _)) => self.go(Place::Thing("album", al)),
+            (36, Go::Song(_, _, _, by)) => self.go(Place::Thing("artist", by)),
+            (38, Go::To(at)) => self.go(at),
+            (30, Go::Song(list, i, ..)) => self.spot.borrow().tell(Order::From(list, i)),
+            (30 | 39, _) => self.spot.borrow().tell(Order::All(format!("spotify:{t}:{i}"), k == 39)),
+            (37, _) => return Some(Say::Copy(format!("https://open.spotify.com/{t}/{i}"))),
+            (32, _) => self.spot.borrow().say(&["playback", "start", "radio", t, "--id", &i]),
+            (31, _) => self.spot.borrow().tell(Order::Ask("POST", format!("me/player/queue?uri=spotify:track:{i}"), "Added to the queue")),
+            (34, _) => {
+                self.aim = Some(Go::Into(i));
+                return Some(Say::Menu);
+            }
+            (33, _) => self.like(&i),
+            _ => {}
+        }
+        None
+    }
+    /// The lists one can put songs into.
+    fn own(&self) -> impl Iterator<Item = &(&'static str, String, String, String, bool)> {
+        self.lib.all.iter().filter(|l| l.4).take(14)
+    }
+    /// What lies under this number, on whichever of the pages.
+    fn meant(&self, k: usize) -> Option<(Go, usize)> {
+        let (all, k) = match k {
+            k if k >= SIDE => (&self.beside.as_ref()?.go, k - SIDE),
+            k if k >= LIB => (&self.shelf[self.thin() as usize].1, k - LIB),
+            k => (&self.way[self.now].go, k.checked_sub(GOES)?),
+        };
+        Some((all.get(k % PLAY)?.clone(), k / PLAY * PLAY))
+    }
+    /// Is there only room for the covers of the library?
+    fn thin(&self) -> bool {
+        self.slim || self.wide.get() < 480
+    }
     fn follow(&mut self, k: usize) -> Reply {
-        let g = self.way[self.now].go.get(k)?.clone();
+        let (g, part) = self.meant(k)?;
+        let (song, list, _) = self.spot.borrow().heard();
+        // the button of what is heard already stops it, and lets it go on
+        let toggles = match (&g, part) {
+            (Go::Song(_, i, ..), 0) => *i == song,
+            (Go::Play(t, i, false), _) | (Go::To(Place::Thing(t, i)), PLAY) => list == format!("spotify:{t}:{i}"),
+            _ => false,
+        };
+        if toggles {
+            self.spot.borrow_mut().order("toggle");
+            return None;
+        }
         let p = self.spot.borrow();
-        match g {
-            Go::Play(t, i, mix) => p.say(&if mix { vec!["playback", "start", "context", t, "--id", &i, "--shuffle"] } else { vec!["playback", "start", "context", t, "--id", &i] }),
-            Go::Song(list, i) => p.tell(Order::From(list, i)),
-            Go::Radio(t, i) => p.say(&["playback", "start", "radio", t, "--id", &i]),
-            Go::Liked(mix) => p.say(&if mix { vec!["playback", "start", "liked", "--random"] } else { vec!["playback", "start", "liked"] }),
-            Go::Speaker(i) => {
+        match (g, part) {
+            (Go::Song(_, i, ..), LIKE) => {
+                drop(p);
+                self.like(&i);
+            }
+            (Go::Song(_, _, _, by), MAKER) if !by.is_empty() => {
+                drop(p);
+                self.go(Place::Thing("artist", by));
+            }
+            (Go::Song(_, _, al, _), ALBUM) if !al.is_empty() => {
+                drop(p);
+                self.go(Place::Thing("album", al));
+            }
+            (Go::Song(list, i, ..), _) => p.tell(Order::From(list, i)),
+            (Go::To(Place::Thing(t, i)), PLAY) => p.tell(Order::All(format!("spotify:{t}:{i}"), false)),
+            (Go::Play(t, i, mix), _) => p.tell(Order::All(format!("spotify:{t}:{i}"), mix)),
+            (Go::Radio(t, i), _) => p.say(&["playback", "start", "radio", t, "--id", &i]),
+            (Go::Liked(mix), _) => p.say(&if mix { vec!["playback", "start", "liked", "--random"] } else { vec!["playback", "start", "liked"] }),
+            (Go::To(Place::Liked), PLAY) => p.say(&["playback", "start", "liked"]),
+            (Go::Speaker(i), _) => {
                 p.say(&["connect", "--id", &i]);
                 drop(p);
                 self.ask(Place::Speakers, false);
             }
-            Go::To(to) => {
+            (Go::To(to), _) => {
                 drop(p);
                 self.go(to);
             }
+            (Go::Only(n), _) => {
+                drop(p);
+                self.only = if self.only == n { 0 } else { n };
+                self.fill();
+            }
+            (Go::Menu(t, i), _) => {
+                drop(p);
+                self.aim = Some(Go::Menu(t, i));
+                return Some(Say::Menu);
+            }
+            (Go::Into(_), _) => {}
         }
         None
     }
 }
-const SIDE: [(&str, fn() -> Place); 7] = [("Home", || Place::Home), ("Liked", || Place::Liked), ("Playlists", || Place::Lists), ("Albums", || Place::Albums), ("Artists", || Place::People), ("Next up", || Place::Next), ("Speakers", || Place::Speakers)];
+/// The first numbers of what is clicked in the library, and at the right.
+const LIB: usize = 2_000_000;
+const SIDE: usize = 3_000_000;
 
 impl App for Spotify {
     fn least(&self) -> (i32, i32) {
@@ -702,7 +1227,7 @@ impl App for Spotify {
         let mut new = self.pics.news();
         self.spot.borrow().shared.wanted.store(self.spot.borrow().begun.elapsed().as_secs() + 8, SeqCst);
         while let Ok((at, r, last)) = self.rx.try_recv() {
-            for s in self.way.iter_mut().filter(|s| s.at == at) {
+            for s in self.way.iter_mut().chain(&mut self.beside).filter(|s| s.at == at) {
                 match &r {
                     Ok((b, g)) => {
                         match &mut s.page {
@@ -714,6 +1239,9 @@ impl App for Spotify {
                     Err(e) => s.trouble = Some(e.clone()),
                 }
                 s.fresh = last;
+            }
+            if let Some(p) = self.beside.as_mut().and_then(|b| b.page.as_mut()) {
+                p.base = SIDE;
             }
             new = true;
         }
@@ -758,10 +1286,55 @@ impl App for Spotify {
                 self.say = Some(Say::Web(u));
             }
         }
+        if let Some(r) = self.coming.as_ref().and_then(|c| c.take()) {
+            self.coming = None;
+            match r {
+                Ok(Value::Object(v)) => {
+                    if v.contains_key("lists") {
+                        self.coming = Some(Later::start(&self.wake, || Lib::ask(1)));
+                    }
+                    for (k, v) in v {
+                        self.raw[k] = v;
+                    }
+                    keep(&Self::lib_file(), self.raw.to_string().as_bytes());
+                    (self.lib, self.vain) = (Lib::read(&self.raw), 0);
+                    self.fill();
+                    new = true;
+                }
+                // somebody else was asking: a little later
+                _ if self.vain < 5 => (self.vain, self.again) = (self.vain + 1, Some(Instant::now() + Duration::from_secs(2))),
+                _ => {}
+            }
+        }
+        if self.again.is_some_and(|t| t < Instant::now()) {
+            self.again = None;
+            self.look_up();
+            if self.vain == 0 {
+                self.ask(self.way[self.now].at.clone(), false);
+            }
+        }
+        // what is written is searched for as soon as the hand rests
+        let t = self.text.trim().to_string();
+        if t.len() > 1 && self.wrote.elapsed().as_millis() > 450 {
+            match &mut self.way[self.now].at {
+                Place::Find(o) if *o == t => {}
+                Place::Find(o) => {
+                    *o = t.clone();
+                    self.ask(Place::Find(t), true);
+                }
+                _ => self.go(Place::Find(t)),
+            }
+        }
         // the words belong to one song
         let id = self.spot.borrow().now.as_ref().map(|n| n.id.clone()).unwrap_or_default();
-        if matches!(self.way[self.now].at, Place::Words(_)) && id != self.words && !id.is_empty() {
+        let other = id != self.words && !id.is_empty();
+        if other {
             self.words = id.clone();
+            if self.beside.as_ref().is_some_and(|b| b.at == Place::Next) {
+                self.ask(Place::Next, false);
+            }
+        }
+        if matches!(&self.way[self.now].at, Place::Words(w) if other && *w != id) {
             self.way[self.now].at = Place::Words(id.clone());
             self.ask(Place::Words(id), false);
         }
@@ -772,6 +1345,7 @@ impl App for Spotify {
     }
     fn since(&self) -> Option<Instant> {
         let p = self.way[self.now].page.as_ref().map(|p| p.since());
+        let p = p.into_iter().chain(self.shelf.iter().map(|s| s.0.since())).chain(self.beside.as_ref().and_then(|b| b.page.as_ref()).map(|p| p.since())).max();
         Some(self.born.max(p.unwrap_or(self.born)).max(self.pics.since().unwrap_or(self.born)).max(self.spot.borrow().since))
     }
     fn loops(&self) -> bool {
@@ -787,105 +1361,207 @@ impl App for Spotify {
         }
         let sheet = &self.way[self.now];
         let spot = self.spot.borrow();
-        let foot = if plain { 24 } else { 44 };
-        let top = if plain { 16 } else { TOOLS };
-        let side = if w > 360 && !plain { 72 } else { 0 };
-        let body = (x + side, y + top, w - side, h - top - foot);
+        self.wide.set(w);
+        let (foot, top) = if plain { (24, 16) } else { (46, TOOLS) };
+        let high = h - top - foot;
+        let side = if plain || w < 240 { 0 } else if self.thin() { 32 } else { 166 };
+        let right = if self.beside.is_some() && w >= 440 { 150 } else { 0 };
+        let body = (x + side, y + top, w - side - right, high);
         p.touch(body, n, 9);
-        match &sheet.page {
-            Some(page) => page.draw(p, n, body, &self.pics, front),
-            None => match &sheet.trouble {
+        let (heard, liked) = (spot.heard(), self.lib.liked.clone());
+        let show = |p: &mut Pen, s: &Sheet, r: R, base: usize| match &s.page {
+            Some(page) => {
+                (*page.heard.borrow_mut(), *page.liked.borrow_mut()) = (heard.clone(), liked.clone());
+                page.draw(p, n, r, &self.pics, front && base == GOES);
+            }
+            None => match &s.trouble {
                 Some(t) => {
-                    let t = short(p, t, body.2 - 16);
-                    p.c.middle(body.0, body.1 + body.3 / 2, body.2, &t, quiet);
+                    let t = short(p, t, r.2 - 16);
+                    p.c.middle(r.0, r.1 + r.3 / 2, r.2, &t, quiet);
                 }
-                None => waves(p, body, self.asked),
+                None => waves(p, r, self.asked),
             },
-        }
+        };
+        show(p, sheet, body, GOES);
+        let (px, py) = (p.d.pointer.0 / p.g.p, p.d.pointer.1 / p.g.p);
+        let on = |r: R| px >= r.0 && px < r.0 + r.2 && py >= r.1 && py < r.1 + r.3;
+        let mut part = 0;
         if side > 0 {
-            let (g, line, soft) = (p.ground(), p.line(), p.soft());
-            p.c.rect(x, y + top, side, body.3, g);
-            p.c.rect(x + side - 1, y + top, 1, body.3, line);
-            for (i, (t, to)) in SIDE.iter().enumerate() {
-                let (ry, k) = (y + top + 5 + i as i32 * 15, 20 + i);
-                let on = sheet.at == to();
-                let over = p.over(n, k);
-                if on || over {
-                    p.c.field(x + 4, ry, side - 9, 14, if on { SEL } else { soft }, if on { SEL } else { soft }, p.round);
-                }
-                p.c.text(x + 9 + (over && !on) as i32, ry + 3, t, if on { GROUND } else if over { TOP } else { quiet });
-                p.touch((x + 2, ry, side - 4, 15), n, k);
+            // the library
+            let (g, line) = (p.ground(), p.line());
+            let r = (x, y + top, side, high);
+            p.c.rect(r.0, r.1, r.2, r.3, g);
+            p.touch(r, n, 9);
+            let (page, head) = (&self.shelf[self.thin() as usize].0, 18);
+            *page.heard.borrow_mut() = heard.clone();
+            page.draw(p, n, (x, r.1 + head, side - 1, high - head), &self.pics, false);
+            p.c.rect(x, r.1, side, head, g);
+            p.touch((x, r.1, side, head), n, 9);
+            if self.thin() {
+                tool(p, n, 19, x + 7, r.1, "library", false);
+            } else {
+                let over = p.over(n, 19);
+                crate::draw::mark(p, "library", x + 9, r.1 + 5, if over { TOP } else { quiet });
+                p.c.text(x + 23, r.1 + 6, "Your Library", TOP);
+                p.touch((x + 4, r.1, 96, head), n, 19);
+                tool(p, n, 21, x + side - 23, r.1, "more", false);
+            }
+            p.c.rect(x + side - 1, r.1, 1, high, line);
+            part = on(r) as u8;
+        }
+        if let (Some(s), 1..) = (&self.beside, right) {
+            let (g, line) = (p.ground(), p.line());
+            let r = (x + w - right, y + top, right, high);
+            p.c.rect(r.0, r.1, r.2, r.3, g);
+            p.touch(r, n, 9);
+            show(p, s, (r.0 + 1, r.1 + 2, right - 1, high - 2), SIDE);
+            p.c.rect(r.0, r.1, 1, high, line);
+            if on(r) {
+                part = 2;
             }
         }
+        self.part.set(part);
+        // above: back, forward, home and the search in the middle
         tools(p, (x, y, w));
         tool(p, n, 1, x + 4, y, "back", false);
         tool(p, n, 2, x + 22, y, "next", false);
-        let mut ex = x + 42;
-        if side == 0 {
-            tool(p, n, 20, ex, y, "Home", sheet.at == Place::Home);
-            tool(p, n, 22, ex + 36, y, "Lists", sheet.at == Place::Lists);
-            ex += 80;
+        let long = if w > 400 { 210 } else { w - 42 - 26 };
+        let ex = if w > 400 { x + (w - long) / 2 } else { x + 62 };
+        tool(p, n, 20, ex - 20, y, "home", sheet.at == Place::Home);
+        entry(p, (ex, y + 1, long), &self.text, if w > 330 { "What do you want to play?" } else { "Search" }, front);
+        p.touch((ex, y, long, TOOLS), n, 15);
+        if !plain && !front && self.text.is_empty() {
+            crate::draw::mark(p, "look", ex + long - 13, y + 5, quiet);
         }
-        tool(p, n, 3, x + w - 46, y, "Words", matches!(sheet.at, Place::Words(_)));
-        entry(p, (ex, y + 1, (x + w - 52 - ex).max(40)), &self.text, "Songs, artists, albums", front);
         // what plays
         let fy = y + h - foot;
         let (g, line) = (p.ground(), p.line());
         p.c.rect(x, fy, w, foot + 1, g);
+        p.touch((x, fy, w, foot), n, 9);
         if !plain {
             p.c.rect(x, fy, w, 1, line);
         }
+        let all = (x, y, w, h);
         let Some(now) = &spot.now else {
             if !hint(p, n, 10, x, fy + foot / 2 - 8, w) {
-                p.c.middle(x, fy + foot / 2 - 3, w, "Choose something to hear", quiet);
+                p.c.middle(x, fy + foot / 2 - 3, w, if spot.shared.device.try_lock().is_ok_and(|d| d.is_none()) && crate::tuner::firefox().is_some() { "The player is getting ready" } else { "Choose something to play" }, quiet);
             }
             return;
         };
-        let t = p.d.begun.elapsed().as_secs_f32();
-        let turn = if now.plays { (t * 12.).floor() / 12. * 2.2 } else { 0. };
-        let come = p.part(spot.since, 460., 0.);
-        let mut tx = x + 8;
-        if !plain {
-            record(p, (x + 7, fy + 6, 33), (!now.cover.is_empty()).then_some((&self.pics, now.cover.as_str())), turn, come);
-            tx = x + 58;
+        if plain {
+            let t = short(p, &format!("{} - {}", now.title, now.by), w - 8);
+            p.c.text(x + 4, fy, &kit::bare(&t), TOP);
+            self.bar.set(hands(p, n, 4, (x + 4, fy + 8, w - 10), now.plays, spot.place(), now.long));
+            return;
         }
-        let beat = 64;
-        let room = x + w - tx - beat - 52;
+        let come = p.part(spot.since, 460., 0.);
         let off = ((1. - out(come)) * 24.) as i32;
+        let wide = w >= 430;
+        // at the left: its cover, its name, whose it is, and whether one likes it
+        crate::page::cover(p, &self.pics, &now.cover, (x + 8, fy + 7, 33, 33), all);
+        p.touch((x + 6, fy + 5, 37, 37), n, 16);
+        let tx = x + 49;
+        let (cx, room) = if wide { (x + w / 2, w / 2 - 126 - 49 - 20) } else { (x + w - 53, w - 49 - 108 - 14) };
         let (a, b) = (short(p, &kit::bare(&now.title), room), short(p, &kit::bare(&now.by), room));
-        p.c.text(tx + off, fy + if plain { 0 } else { 6 }, &a, TOP);
-        p.c.text(tx - off.min(8), fy + if plain { 8 } else { 16 }, &b, quiet);
-        let rx = x + w - 48;
-        tool(p, n, 11, rx - 16, fy + 3, "heart", false);
-        tool(p, n, 12, rx + 3, fy + 3, "mix", now.mix);
-        tool(p, n, 13, rx + 22, fy + 3, "again", now.again);
-        dance(p, (rx - beat - 10, fy + 4, beat - 10, 16), now.plays && now.on == NAME);
-        self.bar.set(hands(p, n, 4, (tx - 4, fy + if plain { 16 } else { 25 }, x + w - 10 - tx), now.plays, spot.place(), now.long));
+        let ty = fy + if wide { 13 } else { 7 };
+        p.c.text(tx + off, ty, &a, TOP);
+        p.c.text(tx + off, ty + 11, &b, quiet);
+        let hx = if wide { tx + p.c.wide(&a).max(p.c.wide(&b)) + 6 } else { cx - 72 };
+        let like = self.lib.liked.contains(&now.id);
+        tool(p, n, 11, hx, ty - if wide { 0 } else { 2 }, if like { "heart" } else { "hollow" }, false);
+        // in the middle: mixed, the one before, the round button, the next, again
+        let by = fy + 2;
+        tool(p, n, 12, cx - 52, by, "mix", now.mix);
+        tool(p, n, 4, cx - 32, by, "first", false);
+        crate::page::disc(p, n, 5, (cx, by + 9, 9), now.plays, all);
+        tool(p, n, 6, cx + 15, by, "last", false);
+        tool(p, n, 13, cx + 35, by, "again", now.again > 0);
+        if now.again == 2 {
+            p.c.text(cx + 47, by + 9, "1", TOP);
+        }
+        // how far it is
+        let (a, b) = if wide { (cx - 88, cx + 88) } else { (tx + 27, x + w - 92) };
+        let ly = fy + if wide { 32 } else { 33 };
+        p.c.right(a - 5, ly - 2, &said(spot.place()), quiet);
+        p.c.text(b + 6, ly - 2, &said(now.long), quiet);
+        let bar = |p: &mut Pen, k: usize, (a, b): (i32, i32), at: f64| {
+            let (soft, ink, over) = (p.soft(), p.ink(), p.over(n, k));
+            let to = a + ((b - a) as f64 * at.clamp(0., 1.)) as i32;
+            p.c.rect(a, ly, b - a, 3, soft);
+            p.c.rect(a, ly + 1, b - a, 1, quiet);
+            p.c.rect(a, ly, to - a, 3, if over { TOP } else { ink });
+            if over {
+                p.c.field(to - 3, ly - 2, 7, 7, TOP, TOP, p.round);
+            }
+            p.touch((a - 3, ly - 5, b - a + 6, 13), n, k);
+        };
+        bar(p, 7, (a, b), spot.place() / now.long.max(1.));
+        self.bar.set((a, b - a));
+        // at the right: the words, what comes next, where it plays, how loud
+        // and below that whether it is heard here
+        let there = now.plays && !now.on.is_empty() && now.on != NAME;
+        let (rx, ry) = if wide { (x + w - 122, fy + if there || hint_wanted(now) { 5 } else { 15 }) } else { (x + w - 58, fy + 24) };
+        let next = |at: &Place| self.beside.as_ref().is_some_and(|b| b.at == *at) || sheet.at == *at;
+        tool(p, n, 3, rx, ry, "mic", matches!(sheet.at, Place::Words(_)));
+        tool(p, n, 17, rx + 18, ry, "queue", next(&Place::Next));
+        tool(p, n, 18, rx + 36, ry, "speaker", next(&Place::Speakers));
+        if wide {
+            let ly2 = ry + 7;
+            tool(p, n, 22, rx + 54, ry, "volume", false);
+            let (a, b, at) = (rx + 74, x + w - 9, spot.loud as f64 / 100.);
+            let (soft, ink, over) = (p.soft(), p.ink(), p.over(n, 14));
+            let to = a + ((b - a) as f64 * at) as i32;
+            p.c.rect(a, ly2, b - a, 3, soft);
+            p.c.rect(a, ly2 + 1, b - a, 1, quiet);
+            p.c.rect(a, ly2, to - a, 3, if over { TOP } else { ink });
+            if over {
+                p.c.field(to - 3, ly2 - 2, 7, 7, TOP, TOP, p.round);
+            }
+            p.touch((a - 3, ry, b - a + 8, TOOLS), n, 14);
+            self.loud.set((a, b - a));
+        }
+        if there {
+            // it is heard somewhere else: where, and a way to have it here
+            let t = short(p, &if wide { format!("On {}", now.on) } else { format!("On {} - play it here", now.on) }, if wide { 104 } else { body.2 - 30 });
+            let tw = p.c.wide(&t) + 12;
+            let (bx, by) = if wide { (x + w - 9 - tw, fy + 27) } else { (x + w - tw - 10, fy - 20) };
+            let (over, ink) = (p.over(n, 23), p.line());
+            p.c.field(bx, by, tw, 15, ink, if over { TOP } else { SEL }, p.round);
+            p.c.text(bx + 6, by + 4, &t, GROUND);
+            p.touch((bx, by, tw, 15), n, 23);
+        }
         if hint_wanted(now) {
-            hint(p, n, 10, x + side, fy - 20, w - side);
+            if wide {
+                hint(p, n, 10, x + w - 132, fy + 26, 132);
+            } else {
+                hint(p, n, 10, body.0, fy - 20, body.2);
+            }
         }
     }
     fn key(&mut self, c: Code, m: u8) -> Reply {
         let page = self.way[self.now].page.as_ref();
         let empty = self.text.is_empty();
         match c {
-            Code::Enter if !self.text.trim().is_empty() => {
-                let t = std::mem::take(&mut self.text);
-                self.go(Place::Find(t.trim().into()));
-            }
             Code::Enter => {
-                if let Some(k) = page.and_then(|p| p.chosen()) {
-                    return self.follow(k);
+                let t = self.text.trim().to_string();
+                if !t.is_empty() && self.way[self.now].at != Place::Find(t.clone()) {
+                    self.go(Place::Find(t));
+                } else if let Some(k) = page.and_then(|p| p.chosen()) {
+                    return self.follow(GOES + k);
                 }
             }
             Code::Char(' ') if empty => self.spot.borrow_mut().order("toggle"),
             Code::Left | Code::Right if m & SHIFT != 0 => self.spot.borrow_mut().order(if c == Code::Left { "previous" } else { "next" }),
             Code::Left | Code::Right if m & ALT == 0 && empty && page.is_some_and(|p| p.side(if c == Code::Left { -1 } else { 1 })) => {}
             Code::Left | Code::Right if m & ALT != 0 || empty => return self.click(if c == Code::Left { 1 } else { 2 }, (0, 0), false),
+            Code::Esc if empty && self.beside.is_some() => self.beside = None,
             Code::Esc => self.text.clear(),
             Code::Char('u') if m & CTRL != 0 => self.text.clear(),
             Code::Back if self.text.pop().is_none() => return self.click(1, (0, 0), false),
-            Code::Char(l) if m & !SHIFT == 0 => self.text.push(l),
+            Code::Char(l) if m & !SHIFT == 0 => {
+                self.text.push(l);
+                self.wrote = Instant::now();
+            }
             Code::Down => _ = page.map(|p| p.step(1)),
             Code::Up => _ = page.map(|p| p.step(-1)),
             Code::PageDown => _ = page.map(|p| p.leap(1)),
@@ -896,6 +1572,28 @@ impl App for Spotify {
     }
     fn click(&mut self, k: usize, at: (i32, i32), _: bool) -> Reply {
         match k {
+            3 if matches!(self.way[self.now].at, Place::Words(_)) => self.now = self.now.saturating_sub(1),
+            14 | 7 => return self.drag(k, at, true),
+            15 if self.text.is_empty() && self.way[self.now].at != Place::Browse => self.go(Place::Browse),
+            16 | 17 => self.aside(Place::Next),
+            18 => self.aside(Place::Speakers),
+            19 if self.wide.get() >= 480 => self.slim ^= true,
+            19 => self.go(Place::Lists),
+            21 => {
+                let name = format!("My Playlist #{}", self.own().count() + 1);
+                self.spot.borrow().say(&["playlist", "new", &name]);
+                self.again = Some(Instant::now() + Duration::from_secs(3));
+                return Some(Say::Tell(format!("{name} is made")));
+            }
+            23 => {
+                let s = self.spot.borrow();
+                s.tell(Order::Here);
+                return Some(Say::Tell("It comes here".into()));
+            }
+            22 => {
+                let v = if self.spot.borrow().loud > 0 { 0 } else { 70 };
+                self.spot.borrow_mut().volume(v, true);
+            }
             1 => self.now = self.now.saturating_sub(1),
             2 => self.now = (self.now + 1).min(self.way.len() - 1),
             3 => {
@@ -906,33 +1604,80 @@ impl App for Spotify {
             4 => self.spot.borrow_mut().order("previous"),
             5 => self.spot.borrow_mut().order("toggle"),
             6 => self.spot.borrow_mut().order("next"),
-            7 => {
-                let (x, w) = self.bar.get();
-                let long = self.spot.borrow().now.as_ref().map_or(0., |n| n.long);
-                self.spot.borrow_mut().seek((at.0 - x) as f64 / w.max(1) as f64 * long);
-            }
+            30..=39 | 50..=69 => return self.choose(k),
             8 if !self.there => self.get(),
             8 => return self.sign_in(),
             10 => return Some(Say::Set("sound.afar", "on".into())),
             11 => {
-                self.spot.borrow().say(&["like"]);
-                return Some(Say::Tell("It is among the songs you like".into()));
+                let i = self.spot.borrow().now.as_ref().map(|n| n.id.clone()).unwrap_or_default();
+                if !i.is_empty() {
+                    self.like(&i);
+                }
             }
             12 | 13 => {
                 let mut s = self.spot.borrow_mut();
-                if let Some(n) = &mut s.now {
-                    if k == 12 { n.mix ^= true } else { n.again ^= true }
-                }
-                s.say(&["playback", if k == 12 { "shuffle" } else { "repeat" }]);
+                let Some(n) = &mut s.now else { return None };
+                let at = if k == 12 {
+                    n.mix ^= true;
+                    format!("me/player/shuffle?state={}", n.mix)
+                } else {
+                    n.again = (n.again + 1) % 3;
+                    format!("me/player/repeat?state={}", ["off", "context", "track"][n.again as usize])
+                };
+                s.tell(Order::Ask("PUT", at, ""));
             }
-            20..=26 => self.go(SIDE[k - 20].1()),
-            k if k >= GOES => return self.follow(k - GOES),
+            20 => self.go(Place::Home),
+            k if k >= GOES => return self.follow(k),
             _ => {}
         }
         None
     }
+    fn drag(&mut self, k: usize, at: (i32, i32), done: bool) -> Reply {
+        let along = |(x, w): (i32, i32)| ((at.0 - x) as f64 / w.max(1) as f64).clamp(0., 1.);
+        let mut s = self.spot.borrow_mut();
+        match k {
+            7 if done => {
+                let long = s.now.as_ref().map_or(0., |n| n.long);
+                s.seek(along(self.bar.get()) * long);
+            }
+            14 => s.volume((along(self.loud.get()) * 100.) as u32, done),
+            _ => {}
+        }
+        None
+    }
+    fn other(&mut self, k: usize, _: (i32, i32)) -> Reply {
+        self.aim = match k {
+            k if k >= GOES => self.meant(k).map(|m| m.0),
+            // the song that plays
+            4..=7 | 11..=13 | 16 => self.spot.borrow().now.as_ref().filter(|n| !n.id.is_empty()).map(|n| Go::Song(n.id.clone(), n.id.clone(), String::new(), String::new())),
+            _ => None,
+        };
+        (!self.menu().is_empty()).then_some(Say::Menu)
+    }
+    fn menu(&self) -> Vec<(String, String, usize)> {
+        let all: &[(&str, &str, usize)] = match &self.aim {
+            Some(Go::Into(_)) => return self.own().enumerate().map(|(k, l)| (l.2.clone(), "a list of yours".into(), 50 + k)).collect(),
+            Some(Go::Song(_, i, al, by)) => {
+                let this = self.spot.borrow().now.as_ref().is_some_and(|n| n.id == *i);
+                &[
+                    (if this { "From the beginning" } else { "Play" }, "", 30), ("Add to queue", "after this song", 31), if self.own().next().is_some() { ("Add to playlist", ">", 34) } else { ("", "", 0) },
+                    (if self.lib.liked.contains(i) { "Remove from Liked Songs" } else { "Save to Liked Songs" }, "", 33), ("Go to song radio", "", 32),
+                    if by.is_empty() { ("", "", 0) } else { ("Go to artist", "", 36) }, if al.is_empty() { ("", "", 0) } else { ("Go to album", "", 35) }, ("Copy song link", "", 37),
+                ]
+            }
+            Some(Go::To(Place::Liked)) => &[("Play", "", 30), ("Shuffle", "", 39)],
+            Some(g @ (Go::To(Place::Thing(t, _)) | Go::Menu(t, _))) => &[if matches!(g, Go::Menu(..)) { ("", "", 0) } else { ("Open", "", 38) }, ("Play", "", 30), ("Shuffle", "", 39), ("Go to radio", "", 32), (match *t { "album" => "Copy album link", "artist" => "Copy artist link", _ => "Copy playlist link" }, "", 37)],
+            _ => &[],
+        };
+        all.iter().filter(|a| !a.0.is_empty()).map(|a| (a.0.into(), a.1.into(), a.2)).collect()
+    }
     fn wheel(&mut self, down: bool) {
-        if let Some(p) = &self.way[self.now].page {
+        let p = match self.part.get() {
+            1 => Some(&self.shelf[self.thin() as usize].0),
+            2 => self.beside.as_ref().and_then(|b| b.page.as_ref()),
+            _ => self.way[self.now].page.as_ref(),
+        };
+        if let Some(p) = p {
             p.roll.by(if down { 48 } else { -48 });
         }
     }
@@ -941,7 +1686,7 @@ impl App for Spotify {
     }
 }
 fn hint_wanted(n: &Now) -> bool {
-    n.plays && n.on == NAME
+    n.plays && n.on == NAME && crate::music::unheard()
 }
 impl Drop for Spotify {
     fn drop(&mut self) {
@@ -1033,7 +1778,7 @@ mod tests {
     fn what_it_says() {
         let v = json!({ "device": { "name": "PaperDesk" }, "repeat_state": "off", "shuffle_state": true, "progress_ms": 61000, "is_playing": true, "item": { "id": "spotify:track:abc", "name": "Song", "duration_ms": 200000, "artists": [{ "name": "A" }, { "name": "B" }], "album": { "images": [{ "url": "big", "width": 640 }, { "url": "mid", "width": 300 }] } } });
         let n = now_of(&v).unwrap();
-        assert_eq!((n.id.as_str(), n.by.as_str(), n.at, n.long, n.cover.as_str(), n.mix, n.again), ("abc", "A, B", 61., 200., "mid", true, false));
+        assert_eq!((n.id.as_str(), n.by.as_str(), n.at, n.long, n.cover.as_str(), n.mix, n.again), ("abc", "A, B", 61., 200., "mid", true, 0));
         assert!(now_of(&Value::Null).is_none());
     }
     #[test]
@@ -1041,10 +1786,10 @@ mod tests {
         let t = json!({ "id": "t1", "name": "Song", "artists": [{ "name": "A" }], "album": { "id": "al" }, "duration": { "secs": 65, "nanos": 0 } });
         let v = json!({ "Album": { "album": { "id": "al", "name": "Al", "artists": [], "release_date": "2020-01-01" }, "tracks": [t] } });
         let (b, g) = write(&Place::Thing("album", "al".into()), &v);
-        assert!(matches!(&b[0], Block::Head { name, .. } if name == "Al"));
-        assert!(g.contains(&Go::Song("spotify:album:al".into(), "t1".into())));
-        assert!(b.iter().any(|b| matches!(b, Block::Row { right, .. } if right == "1:05")));
-        for p in [Place::Home, Place::Liked, Place::Lists, Place::Next, Place::Words(String::new()), Place::Thing("artist", "x".into()), Place::Find("x".into()), Place::Speakers] {
+        assert!(matches!(&b[0], Block::Banner { name, .. } if name == "Al"));
+        assert!(g.contains(&Go::Song("spotify:album:al".into(), "t1".into(), "al".into(), String::new())));
+        assert!(b.iter().any(|b| matches!(b, Block::Song { right, .. } if right == "1:05")));
+        for p in [Place::Home, Place::Liked, Place::Lists, Place::Next, Place::Words(String::new()), Place::Thing("artist", "x".into()), Place::Find("x".into()), Place::Browse, Place::Speakers] {
             for v in [Value::Null, json!([{}]), json!({ "tracks": [{}] }), json!("a\n\nb")] {
                 write(&p, &v);
             }

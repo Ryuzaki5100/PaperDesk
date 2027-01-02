@@ -46,6 +46,19 @@ pub enum Block {
     /// covers beside each other: picture, name, what is below it, where it leads
     Covers(Vec<(String, String, String, usize)>),
     Garden(Vec<u8>, String),
+    /// of these only as many as fit beside each other, round ones for people; behind each a button that plays it
+    Shelf(Vec<(String, String, String, usize)>, bool),
+    /// what one comes back to, small and side by side; without a picture: kinds of things, in large fields
+    Tiles(Vec<(String, String, String, usize)>),
+    /// what a list is: its cover, which kind of thing, its name in large letters, what else there is to say
+    Banner { pic: String, kind: String, name: String, line: String, round: bool },
+    /// the large button that plays all of this, and what else can be done with it
+    Deck { list: String, go: usize, keys: Vec<Key> },
+    /// over the songs of a list
+    Columns,
+    Song { n: usize, id: String, pic: String, name: String, line: String, album: String, right: String, go: usize },
+    /// a title, and where there is more
+    More(String, usize),
     Rule,
     Gap(i32),
 }
@@ -56,6 +69,7 @@ enum Kind {
     /// which block
     Whole(usize),
     Covers(usize, usize, usize),
+    Tiles(usize, usize, usize),
 }
 struct Line {
     y: i32,
@@ -80,14 +94,24 @@ pub struct Page {
     grown: Cell<Instant>,
     /// the row that the keys are on, among those that can be chosen
     pub at: Cell<Option<usize>>,
+    /// the first number of what can be clicked on this one
+    pub base: usize,
+    /// of a list with songs: which one is heard, out of which list, and whether it goes on; and which are liked
+    pub heard: RefCell<(String, String, bool)>,
+    pub liked: RefCell<std::rc::Rc<std::collections::HashSet<String>>>,
 }
+/// What of a row was hit, on top of its number: the button that plays, the heart, who made it, its album.
+pub const PLAY: usize = 100_000;
+pub const LIKE: usize = 200_000;
+pub const MAKER: usize = 300_000;
+pub const ALBUM: usize = 400_000;
 /// The first number of what can be clicked on a page.
 pub const GOES: usize = 1000;
 const COVER: i32 = 62;
 
 impl Page {
     pub fn new(blocks: Vec<Block>) -> Page {
-        Page { blocks, roll: Roll::default(), born: Instant::now(), laid: Default::default(), sizes: Default::default(), seen: Cell::new(100), grown: Cell::new(Instant::now()), at: Cell::new(None) }
+        Page { blocks, roll: Roll::default(), born: Instant::now(), laid: Default::default(), sizes: Default::default(), seen: Cell::new(100), grown: Cell::new(Instant::now()), at: Cell::new(None), base: GOES, heard: Default::default(), liked: Default::default() }
     }
     /// The same page with newer things on it: it stays where it is.
     pub fn renew(&mut self, blocks: Vec<Block>) {
@@ -135,6 +159,23 @@ impl Page {
                 },
                 Block::Garden(..) => if plain { 64 } else { 7 * garden_step(inner) + 18 },
                 Block::Rule => 9 - plain as i32,
+                Block::Banner { .. } => if plain { 24 } else { banner(inner) + 14 },
+                Block::Deck { .. } => if plain { 8 } else { 32 },
+                Block::Columns => if plain { 8 } else { 15 },
+                Block::Song { .. } => if plain { 8 } else { 25 },
+                Block::More(..) => gap(10) + lh + gap(5),
+                Block::Shelf(c, _) => {
+                    let n = many(inner).min(c.len());
+                    put(&mut y, if plain { 16 } else { wide_of(inner) + 34 }, 0, Kind::Covers(i, 0, n));
+                    continue;
+                }
+                Block::Tiles(c) => {
+                    let n = beside(inner);
+                    for a in (0..c.len()).step_by(n) {
+                        put(&mut y, if plain { 8 } else if c[a].0.is_empty() { 40 } else { 29 }, 0, Kind::Tiles(i, a, (a + n).min(c.len())));
+                    }
+                    continue;
+                }
                 Block::Gap(n) => gap(*n),
                 Block::Text(s, x) => {
                     for l in wrap(s, ((inner - x) / one) as usize) {
@@ -171,12 +212,12 @@ impl Page {
         for l in &l.lines {
             match &l.what {
                 Kind::Whole(i) => {
-                    if let Block::Row { go, .. } = &self.blocks[*i] {
+                    if let Block::Row { go, .. } | Block::Song { go, .. } = &self.blocks[*i] {
                         v.push((l.y, l.h, *go));
                     }
                 }
-                Kind::Covers(i, a, z) => {
-                    if let Block::Covers(c) = &self.blocks[*i] {
+                Kind::Covers(i, a, z) | Kind::Tiles(i, a, z) => {
+                    if let Block::Covers(c) | Block::Shelf(c, _) | Block::Tiles(c) = &self.blocks[*i] {
                         v.extend(c[*a..*z].iter().map(|c| (l.y, l.h, c.3)));
                     }
                 }
@@ -270,7 +311,7 @@ impl Page {
                     let mut at = lx;
                     for s in s {
                         let sw = s.t.chars().count() as i32 * one;
-                        let over = s.go.is_some_and(|g| p.over(id, GOES + g));
+                        let over = s.go.is_some_and(|g| p.over(id, self.base + g));
                         if s.k == 2 && !plain {
                             band(p, (at - 1, ly, sw + 1, 10), clip, soft);
                         }
@@ -281,7 +322,7 @@ impl Page {
                             band(p, (at, ly + 9, sw - 1, 1), clip, if over { SEL } else { ink });
                         }
                         if let Some(g) = s.go {
-                            touch(p, (at, ly, sw, l.h), clip, id, GOES + g);
+                            touch(p, (at, ly, sw, l.h), clip, id, self.base + g);
                         }
                         at += sw;
                     }
@@ -307,31 +348,260 @@ impl Page {
                     }
                 }
                 Kind::Covers(b, a, z) => {
-                    let Block::Covers(all) = &self.blocks[*b] else { continue };
+                    let (all, shelf, round) = match &self.blocks[*b] {
+                        Block::Covers(all) => (all, false, false),
+                        Block::Shelf(all, round) => (all, true, *round),
+                        _ => continue,
+                    };
+                    let size = if shelf { wide_of(inner) } else { COVER };
                     for (k, (pic, name, line, go)) in all[*a..*z].iter().enumerate() {
-                        let cx = lx + k as i32 * (COVER + 8);
-                        let n = GOES + go;
+                        let cx = lx + k as i32 * (size + 8);
+                        let n = self.base + go;
                         let on = on == Some(*go);
-                        let lift = if on || p.over(id, n) { 2 } else { 0 };
+                        let over = p.over(id, n) || shelf && p.over(id, n + PLAY);
+                        let lift = if on || over { 2 } else { 0 };
                         if on {
-                            band(p, (cx - 3, ly - 1, COVER + 6, l.h - 3), clip, soft);
-                            band(p, (cx - 3, ly + l.h - 5, COVER + 6, 2), clip, SEL);
+                            band(p, (cx - 3, ly - 1, size + 6, l.h - 3), clip, soft);
+                            band(p, (cx - 3, ly + l.h - 5, size + 6, 2), clip, SEL);
                         }
                         if !plain {
-                            self.cover(p, pics, pic, (cx, ly + 3 - lift, COVER, COVER), clip);
+                            self.cover(p, pics, pic, (cx, ly + 3 - lift, size, size), clip);
                         }
-                        let ty = ly + if plain { 0 } else { COVER + 8 };
+                        let ty = ly + if plain { 0 } else { size + 8 };
                         for (j, (t, c)) in [(name, TOP), (line, quiet)].into_iter().enumerate() {
                             let ty = ty + j as i32 * if plain { 8 } else { 10 };
                             if fits(ty) {
-                                let t = short(p, t, COVER + 2);
+                                let t = short(p, t, size + 2);
                                 p.c.text(cx, ty, &t, c);
                             }
                         }
-                        touch(p, (cx, ly, COVER, l.h), clip, id, n);
+                        touch(p, (cx, ly, size, l.h), clip, id, n);
+                        if round && !plain {
+                            circle(p, (cx, ly + 3 - lift, size), clip);
+                        }
+                        if shelf && over && !plain {
+                            disc(p, id, n + PLAY, (cx + size - 13, ly + size - 12, 9), false, clip);
+                        }
+                    }
+                }
+                Kind::Tiles(b, a, z) => {
+                    let Block::Tiles(all) = &self.blocks[*b] else { continue };
+                    let each = (inner + 6) / beside(inner) as i32 - 6;
+                    for (k, (pic, name, line, go)) in all[*a..*z].iter().enumerate() {
+                        let (cx, n) = (lx + k as i32 * (each + 6), self.base + go);
+                        let over = p.over(id, n) || p.over(id, n + PLAY) || on == Some(*go);
+                        if plain {
+                            let t = short(p, name, each - 8);
+                            p.c.text(cx, ly, &t, if over { TOP } else { quiet });
+                            touch(p, (cx, ly, each, l.h), clip, id, n);
+                            continue;
+                        }
+                        let h = l.h - 5;
+                        let (edge, fill) = (p.line(), if over { p.ground() } else { soft });
+                        band(p, (cx, ly, each, h), clip, edge);
+                        band(p, (cx + 1, ly + 1, each - 2, h - 2), clip, fill);
+                        touch(p, (cx, ly, each, h), clip, id, n);
+                        if pic.is_empty() {
+                            // each kind has its own weave
+                            let seed = name.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) as i32;
+                            for j in 1..h - 1 {
+                                for i in each * 2 / 5..each - 1 {
+                                    let (u, v) = (i - each, j - h);
+                                    let on = match seed.rem_euclid(5) { 0 => (u + v).rem_euclid(6) < 2, 1 => (u * u + v * v) / 40 % 2 == 0 && u * u + v * v < 900, 2 => u.rem_euclid(5) == 0 && v.rem_euclid(5) < 3, 3 => (u - v).rem_euclid(8) < 3, _ => (u / 4 + v / 4) % 2 == 0 };
+                                    let most = (i - each * 2 / 5) as f32 / (each * 3 / 5) as f32;
+                                    if on && crate::canvas::bayer(i, j) < most && ly + j > y && ly + j < y + h_of(clip) {
+                                        p.c.dot(cx + i, ly + j, if over { SEL } else { quiet });
+                                    }
+                                }
+                            }
+                            for (i, t) in kit::lines(name, ((each - 12) / one).max(4) as usize).iter().take(2).enumerate() {
+                                let ty = ly + 6 + i as i32 * 11;
+                                if fits(ty) {
+                                    band(p, (cx + 4, ty - 2, p.c.wide(t) + 4, 11), clip, fill);
+                                    p.c.text(cx + 6, ty, t, TOP);
+                                }
+                            }
+                            continue;
+                        }
+                        cover(p, pics, pic, (cx + 1, ly + 1, h - 2, h - 2), clip);
+                        let (tx, heard) = (cx + h + 5, self.heard.borrow());
+                        let plays = !line.is_empty() && heard.1 == *line;
+                        let room = each - h - 9 - if over || plays { 20 } else { 0 };
+                        if fits(ly + 8) {
+                            let t = short(p, name, room);
+                            p.c.text(tx, ly + 8, &t, TOP);
+                        }
+                        if over {
+                            disc(p, id, n + PLAY, (cx + each - 13, ly + h / 2, 8), plays && heard.2, clip);
+                        } else if plays {
+                            beat(p, (cx + each - 16, ly + 8), heard.2, clip);
+                        }
                     }
                 }
                 Kind::Whole(i) => match &self.blocks[*i] {
+                    Block::Banner { pic, kind, name, line, round } => {
+                        if plain {
+                            for (i, t) in [name, line].into_iter().enumerate() {
+                                p.c.text(lx, ly + i as i32 * 8, t, if i == 0 { TOP } else { quiet });
+                            }
+                            continue;
+                        }
+                        // the ground grows lighter downwards, in dots
+                        for j in 0..l.h + 30 {
+                            let (ty, much) = (ly - 5 + j, 1. - j as f32 / (l.h + 30) as f32);
+                            if ty >= y && ty < y + h {
+                                for i in x..x + w - 6 {
+                                    if crate::canvas::bayer(i, j) < much {
+                                        p.c.dot(i, ty, soft);
+                                    }
+                                }
+                            }
+                        }
+                        let s = banner(inner);
+                        cover(p, pics, pic, (lx, ly + 4, s, s), clip);
+                        if *round {
+                            circle(p, (lx, ly + 4, s), clip);
+                        }
+                        let (tx, room) = (lx + s + 9, inner - s - 9);
+                        // as large as it fits, in two lines if it must be
+                        let n = name.chars().count() as i32;
+                        let big = if s > 60 && n * 18 <= room { 3 } else { 2 };
+                        let rows = kit::lines(name, (room / (6 * big)).max(4) as usize);
+                        let rows: Vec<String> = if rows.len() > 2 { vec![rows[0].clone(), short(p, &rows[1..].join(" "), room / big)] } else { rows };
+                        let all = rows.len() as i32 * (9 * big + 2) + 24;
+                        let mut ty = ly + 4 + (s - all).max(0) / 2;
+                        if fits(ty) {
+                            p.c.text(tx, ty, kind, quiet);
+                        }
+                        ty += 12;
+                        for r in rows {
+                            if ty + 8 * big > y && ty < y + h {
+                                p.c.text_k(tx, ty, &r, TOP, big);
+                            }
+                            ty += 9 * big + 2;
+                        }
+                        if fits(ty + 2) {
+                            let t = short(p, line, room);
+                            p.c.text(tx, ty + 2, &t, quiet);
+                        }
+                    }
+                    Block::Deck { list, go, keys } => {
+                        let (n, heard) = (self.base + go, self.heard.borrow());
+                        let plays = heard.2 && heard.1 == *list;
+                        let mut kx = lx;
+                        if plain {
+                            tool(p, id, n, kx, ly, if plays { "pause" } else { "play" }, false);
+                            kx += 20;
+                        } else {
+                            disc(p, id, n, (lx + 12, ly + 14, 12), plays, clip);
+                            kx += 32;
+                        }
+                        for k in keys {
+                            if ly + 6 > y && ly + 16 < y + h || plain {
+                                tool(p, id, self.base + k.1, kx, ly + if plain { 0 } else { 6 }, &k.0, k.2);
+                            }
+                            kx += key_wide(&k.0, one) + 6;
+                        }
+                    }
+                    Block::Columns => {
+                        let c = columns(lx, inner);
+                        if fits(ly + 2) {
+                            p.c.right(c.name - 30, ly + 2, "#", quiet);
+                            p.c.text(c.name - 24, ly + 2, "Title", quiet);
+                            if c.album > 0 {
+                                p.c.text(c.album, ly + 2, "Album", quiet);
+                            }
+                            if !plain {
+                                mark(p, "clock", c.end - 9, ly + 1, quiet);
+                            }
+                        }
+                        if !plain {
+                            band(p, (lx, ly + 12, inner, 1), clip, p.line());
+                        }
+                    }
+                    Block::Song { n: nth, id: me, pic, name, line, album, right, go } => {
+                        let n = self.base + go;
+                        let c = columns(lx, inner);
+                        let heard = self.heard.borrow();
+                        let this = !me.is_empty() && heard.0 == *me;
+                        let over = [0, PLAY, LIKE, MAKER, ALBUM].iter().any(|k| p.over(id, n + k));
+                        let down = (p.push(id, n) * 2.) as i32;
+                        if over || stop == Some(l.y) {
+                            band(p, (x + 5 + down, ly, w - 14 - 2 * down, l.h), clip, soft);
+                            if stop == Some(l.y) {
+                                band(p, (x + 5, ly, 2, l.h), clip, SEL);
+                            }
+                        }
+                        touch(p, (x + 4, ly, w - 12, l.h), clip, id, n);
+                        let ty = ly + if plain { 0 } else { 3 };
+                        if plain {
+                            let t = short(p, &format!("{name} - {line}"), inner - 40);
+                            p.c.text(lx, ty, &t, if this { TOP } else { quiet });
+                            p.c.right(c.end, ty, right, quiet);
+                            continue;
+                        }
+                        // its number, or that it is heard, or the button
+                        if over {
+                            if fits(ly + 8) {
+                                mark(p, if this && heard.2 { "pause" } else { "play" }, lx, ly + 8, TOP);
+                            }
+                        } else if this {
+                            beat(p, (lx, ly + 7), heard.2, clip);
+                        } else if fits(ly + 9) {
+                            p.c.right(c.name - 30, ly + 9, &nth.to_string(), quiet);
+                        }
+                        cover(p, pics, pic, (c.name - 24, ly + 2, 20, 20), clip);
+                        let room = if c.album > 0 { c.album - 8 } else { c.heart - 4 } - c.name;
+                        if fits(ty) {
+                            let t = short(p, name, room);
+                            p.c.text(c.name, ty, &t, TOP);
+                            if this {
+                                // what is heard is underlined, as there are no second colours on paper
+                                band(p, (c.name, ty + 8, p.c.wide(&t), 1), clip, TOP);
+                            }
+                        }
+                        let by = |p: &mut Pen, tx: i32, ty: i32, t: &str, room: i32, k: usize| {
+                            if t.is_empty() || !fits(ty) {
+                                return;
+                            }
+                            let t = short(p, t, room);
+                            let (on, tw) = (p.over(id, n + k), p.c.wide(&t));
+                            p.c.text(tx, ty, &t, if on { TOP } else { quiet });
+                            if on {
+                                band(p, (tx, ty + 8, tw, 1), clip, TOP);
+                            }
+                            touch(p, (tx, ty - 1, tw, 10), clip, id, n + k);
+                        };
+                        by(p, c.name, ty + 11, line, room, MAKER);
+                        if c.album > 0 {
+                            by(p, c.album, ly + 9, album, c.heart - 6 - c.album, ALBUM);
+                        }
+                        let liked = self.liked.borrow().contains(me);
+                        if (liked || over) && fits(ly + 8) && !me.is_empty() {
+                            mark(p, if liked { "heart" } else { "hollow" }, c.heart, ly + 8 - p.over(id, n + LIKE) as i32, if p.over(id, n + LIKE) { TOP } else { quiet });
+                            touch(p, (c.heart - 3, ly + 3, 15, 18), clip, id, n + LIKE);
+                        }
+                        if fits(ly + 9) {
+                            p.c.right(c.end, ly + 9, right, quiet);
+                        }
+                    }
+                    Block::More(t, go) => {
+                        let ty = ly + if plain { 0 } else { 11 };
+                        if fits(ty) {
+                            let all = "Show all";
+                            let (aw, n) = (p.c.wide(all), self.base + go);
+                            let t = short(p, t, inner - if *go == usize::MAX { 0 } else { aw + 10 });
+                            p.c.text(lx, ty, &t, TOP);
+                            if *go != usize::MAX {
+                                let over = p.over(id, n);
+                                p.c.text(lx + inner - aw, ty, all, if over { TOP } else { quiet });
+                                if over && !plain {
+                                    band(p, (lx + inner - aw, ty + 9, aw, 1), clip, TOP);
+                                }
+                                touch(p, (lx + inner - aw - 3, ty - 3, aw + 6, 14), clip, id, n);
+                            }
+                        }
+                    }
                     Block::Head { pic, name, lines } => {
                         let mut tx = lx;
                         if !pic.is_empty() && !plain {
@@ -365,13 +635,13 @@ impl Page {
                                 (kx, ky) = (lx, ky + if plain { 8 } else { TOOLS });
                             }
                             if ky + 4 > y && ky + 12 < y + h {
-                                tool(p, id, GOES + k.1, kx, ky, &k.0, k.2);
+                                tool(p, id, self.base + k.1, kx, ky, &k.0, k.2);
                             }
                             kx += kw + 4;
                         }
                     }
                     Block::Row { sign, pic, name, line, right, go } => {
-                        let n = GOES + go;
+                        let n = self.base + go;
                         let over = p.over(id, n);
                         let down = (p.push(id, n) * 2.) as i32;
                         if over || stop == Some(l.y) {
@@ -381,6 +651,11 @@ impl Page {
                             }
                         }
                         let mid = ly + (l.h - 1) / 2;
+                        if w < 60 && !plain {
+                            self.cover(p, pics, pic, (x + (w - 22) / 2, mid - 11, 22, 22), clip);
+                            touch(p, (x, ly, w, l.h), clip, id, n);
+                            continue;
+                        }
                         let mut tx = lx;
                         if plain {
                         } else if !pic.is_empty() {
@@ -395,7 +670,12 @@ impl Page {
                             }
                             tx += 15;
                         }
-                        let end = lx + inner - 2;
+                        let mut end = lx + inner - 2;
+                        let heard = self.heard.borrow();
+                        if !plain && self.base != GOES && !heard.1.is_empty() && pic.strip_prefix("sp:").is_some_and(|k| heard.1.strip_prefix("spotify:").is_some_and(|h| h.replace(':', "/") == k)) {
+                            beat(p, (end - 10, mid - 4), heard.2, clip);
+                            end -= 16;
+                        }
                         let ty = if plain { ly } else if line.is_empty() { mid - 3 } else { mid - 9 };
                         let rw = if right.is_empty() { 0 } else { p.c.wide(right) + 8 };
                         if fits(ty) {
@@ -422,7 +702,7 @@ impl Page {
                             p.c.text(tx, ty, name, TOP);
                             p.c.right(lx + inner - 6, ty, when, quiet);
                         }
-                        touch(p, (lx, ly, p.c.wide(name) + 26, l.h), clip, id, GOES + go);
+                        touch(p, (lx, ly, p.c.wide(name) + 26, l.h), clip, id, self.base + go);
                     }
                     Block::Pic { at, alt, go } => {
                         let most = (inner * p.g.p, 190 * p.g.p);
@@ -438,7 +718,7 @@ impl Page {
                                 p.photo_in(r, clip, &f, size);
                                 veil(p, r, clip, p.part(when, 260., 0.));
                                 if let Some(g) = go {
-                                    touch(p, r, clip, id, GOES + g);
+                                    touch(p, r, clip, id, self.base + g);
                                 }
                             }
                             k => {
@@ -451,7 +731,7 @@ impl Page {
                                     p.c.text(lx + 14, ly + 2, &t, quiet);
                                 }
                                 if let Some(g) = go {
-                                    touch(p, (lx, ly, inner, l.h), clip, id, GOES + g);
+                                    touch(p, (lx, ly, inner, l.h), clip, id, self.base + g);
                                 }
                             }
                         }
@@ -485,12 +765,85 @@ impl Page {
         cover(p, pics, at, r, clip)
     }
 }
+/// How many lie beside each other on a shelf, and how wide each of them is then: the row is always full.
+fn many(w: i32) -> usize {
+    ((w + 8) / (if w > 330 { 76 } else { 66 })).max(2) as usize
+}
+fn wide_of(w: i32) -> i32 {
+    (w + 8) / many(w) as i32 - 8
+}
+fn beside(w: i32) -> usize {
+    (w / 120).clamp(1, 4) as usize
+}
+fn banner(w: i32) -> i32 {
+    if w > 330 { 76 } else if w > 210 { 62 } else { 44 }
+}
+struct Cols {
+    name: i32,
+    /// 0: there is no room for it
+    album: i32,
+    heart: i32,
+    end: i32,
+}
+fn columns(x: i32, w: i32) -> Cols {
+    let end = x + w - 3;
+    let heart = end - 44;
+    Cols { name: x + 44, album: if w > 300 { x + 44 + (heart - x - 44) * 3 / 5 } else { 0 }, heart, end }
+}
+fn h_of(r: R) -> i32 {
+    r.3
+}
+/// The round button that plays: larger when the hand is on it, smaller when it is pressed.
+pub fn disc(p: &mut Pen, id: u64, n: usize, (cx, cy, r): (i32, i32, i32), plays: bool, clip: R) {
+    let over = p.over(id, n);
+    let r2 = r + over as i32 - (p.push(id, n) * 3.) as i32;
+    for j in -r2..=r2 {
+        let half = (((r2 * r2 + r2 - j * j) as f32).max(0.)).sqrt() as i32;
+        band(p, (cx - half, cy + j, 2 * half + 1, 1), clip, if over { TOP } else { SEL });
+    }
+    if cy - 4 > clip.1 && cy + 4 < clip.1 + clip.3 {
+        mark(p, if plays { "pause" } else { "play" }, cx - 4 + !plays as i32, cy - 3, GROUND);
+    }
+    touch(p, (cx - r, cy - r, 2 * r + 1, 2 * r + 1), clip, id, n);
+}
+/// Takes the corners off a picture of somebody.
+fn circle(p: &mut Pen, (x, y, s): (i32, i32, i32), clip: R) {
+    let (g, line, r) = (p.ground(), p.line(), s as f32 / 2.);
+    for j in -1..=s {
+        let v = j as f32 + 0.5 - r;
+        let half = (r * r - v * v).max(0.).sqrt().round() as i32;
+        let cut = (s / 2 - half).max(0);
+        for (a, edge) in [(x - 1, x + cut), (x + s - cut, x + s - cut - 1)] {
+            band(p, (a, y + j, cut + 1, 1), clip, g);
+            if j >= 0 && j < s {
+                band(p, (edge, y + j, 1, 1), clip, line);
+            }
+        }
+    }
+}
+/// Three bars that dance where something is heard, and lie still while it waits.
+pub fn beat(p: &mut Pen, (x, y): (i32, i32), plays: bool, clip: R) {
+    let t = (p.d.begun.elapsed().as_secs_f32() * 10.).floor() / 10.;
+    for k in 0..3 {
+        let h = if plays { 2 + (((t * (5. + k as f32 * 1.7) + k as f32 * 2.).sin() * 0.5 + 0.5) * 6.) as i32 } else { 2 };
+        band(p, (x + k * 4, y + 9 - h, 3, h), clip, TOP);
+    }
+}
 pub fn cover(p: &mut Pen, pics: &Pics, at: &str, (x, y, w, h): R, clip: R) {
     if y + h <= clip.1 || y >= clip.1 + clip.3 {
         return;
     }
     let (soft, line) = (p.soft(), p.line());
     band(p, (x - 1, y - 1, w + 2, h + 2), clip, line);
+    if let Some(sign) = at.strip_prefix('=') {
+        // no picture, but a sign
+        band(p, (x, y, w, h), clip, SEL);
+        let k = (w / 20).max(1);
+        if y + h / 2 - 4 * k > clip.1 && y + h / 2 + 4 * k < clip.1 + clip.3 {
+            crate::draw::mark_k(p, sign, x + (w - 9 * k) / 2, y + (h - 8 * k) / 2, GROUND, k);
+        }
+        return;
+    }
     let size = (w * p.g.p, h * p.g.p);
     match pics.get(at, size, true) {
         Pic::Here(f, when) => {

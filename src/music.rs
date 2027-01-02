@@ -322,9 +322,13 @@ pub fn hands(p: &mut Pen, id: u64, n: usize, (x, y, w): (i32, i32, i32), plays: 
     (a, b - a)
 }
 /// Where it can be heard, if that is nowhere yet.
-pub fn hint(p: &mut Pen, id: u64, n: usize, x: i32, y: i32, w: i32) -> bool {
+/// Does nobody hear what is played?
+pub fn unheard() -> bool {
     let (ears, speakers) = sound::ears();
-    if ears > 0 || speakers && !sound::afar() {
+    !(ears > 0 || speakers && !sound::afar())
+}
+pub fn hint(p: &mut Pen, id: u64, n: usize, x: i32, y: i32, w: i32) -> bool {
+    if !unheard() {
         return false;
     }
     let t = if sound::afar() { "Hear it where you sit" } else { "Nobody hears it yet: a page for that" };

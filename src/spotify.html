@@ -1,0 +1,32 @@
+<!doctype html><meta charset="utf-8"><title>PaperDesk</title><script>
+let line = Promise.resolve(); // one after the other, or "it loads" could arrive after "it plays"
+const say = (k, v) => line = line.then(() => fetch('said?' + k + '=' + encodeURIComponent(typeof v == 'string' ? v : JSON.stringify(v)))).catch(() => {});
+window.onSpotifyWebPlaybackSDKReady = () => {
+  const p = new Spotify.Player({ name: 'PaperDesk', volume: 1, getOAuthToken: async c => c(await (await fetch('token')).text()) });
+  p.addListener('ready', d => say('ready', d.device_id));
+  p.addListener('not_ready', () => say('away', '-'));
+  for (const e of ['initialization_error', 'account_error', 'playback_error']) p.addListener(e, d => say('wrong', e + ': ' + (d && d.message)));
+  let last = '';
+  p.addListener('player_state_changed', s => {
+    if (!s) return say('state', 'null');
+    const t = s.track_window.current_track || {}, i = (t.album && t.album.images) || [];
+    const n = JSON.stringify({
+      id: (t.linked_from && t.linked_from.id) || t.id || '', title: t.name || '', by: (t.artists || []).map(a => a.name).join(', '),
+      plays: !s.paused, loads: !!s.loading, at: s.position / 1000, long: s.duration / 1000,
+      cover: (i.find(i => i.width < 400 && i.width > 100) || i[0] || {}).url || '', mix: !!s.shuffle, again: s.repeat_mode || 0, list: (s.context && s.context.uri) || '',
+    });
+    if (n != last) say('state', last = n);
+  });
+  new EventSource('orders').onmessage = e => {
+    const [w, n] = e.data.split(' ');
+    if (w == 'toggle') p.togglePlay();
+    if (w == 'play') p.resume();
+    if (w == 'pause') p.pause();
+    if (w == 'next') p.nextTrack();
+    if (w == 'previous') p.previousTrack();
+    if (w == 'seek') p.seek(+n);
+    if (w == 'volume') p.setVolume(n / 100);
+  };
+  p.connect();
+};
+</script><script src="https://sdk.scdn.co/spotify-player.js" onerror="say('wrong','Spotify cannot be reached')"></script>

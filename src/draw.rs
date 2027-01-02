@@ -3,6 +3,7 @@
 //!   paper  ink on paper: hard shadows, striped title bars, outlined icons
 //! From the back to the front; whatever is drawn also says what a click there does (`hits`).
 
+use crate::kept::{Pane, Soft};
 use crate::{
     canvas::{film, icon, lens, picture, tones, wallpaper, wide, Canvas, Icon, Photo, PHOTO},
     desk::{small, Act, Desk, Do, Hit, Inside, Mode, Win},
@@ -28,7 +29,7 @@ pub struct Pen<'a> {
     /// what is laid now is to be sharp at once
     quick: bool,
     /// what lies below the window that is drawn, out of focus
-    under: Option<(R, Vec<Rgb>)>,
+    under: Option<std::rc::Rc<Soft>>,
     /// the screen before a panel came, while it comes
     before: Option<(Canvas, Buffer)>,
     pub d: &'a Desk,
@@ -74,11 +75,12 @@ fn letters(p: &mut Pen, t: &crate::shell::Shell, (x, y, w, h): R, front: bool, g
         // the shell's own ground is left out, so that what lies below is seen
         let bg = p.d.colors.bg;
         let mut v = photo.rgb.to_vec();
-        if let Some((u, soft)) = &p.under {
+        if let Some(s) = &p.under {
+            let (u, soft) = (s.r, coat(s, TERM, p));
             for (i, c) in v.chunks_exact_mut(3).enumerate().filter(|c| *c.1 == bg) {
                 let (x, y) = (i as i32 % photo.w * size.0 / photo.w.max(1) / g.p, i as i32 / photo.w * size.1 / photo.h.max(1) / g.p);
                 if let Some(b) = soft.get(((y + r.1 - u.1) * u.2 + x + r.0 - u.0) as usize) {
-                    c.copy_from_slice(&coated(*b, p.d.pal[TERM as usize], p.paper, p.d.store.config.look().clear));
+                    c.copy_from_slice(b);
                 }
             }
         }
@@ -343,6 +345,17 @@ impl Pen<'_> {
             return self.clear(r);
         }
         let w = whole(r, &self.g, &self.c);
+        if w.2 <= 0 || w.3 <= 0 {
+            return;
+        }
+        let how = [1, r.0 as i64, r.1 as i64, r.2 as i64, r.3 as i64, base as i64, edge.map_or(-1, |e| e as i64), (coat * 1000.) as i64, self.d.store.config.look().clear, self.paper as i64, self.round as i64];
+        let d = self.d;
+        let Pane::Done(rgb) = d.panes.get(&self.c, &self.buf, &d.pal, &self.g, w, &how, || Pane::Done(std::sync::Arc::new(self.glass_of(r, w, base, edge, coat)))) else { return };
+        self.clear(r);
+        let show = (w.2 * self.g.p, w.3 * self.g.p);
+        self.c.photo(w, &Photo { w: w.2, h: w.3, rgb, ..Default::default() }, show);
+    }
+    fn glass_of(&self, r: R, w: R, base: u8, edge: Option<u8>, coat: f32) -> Vec<u8> {
         let clear = self.seen(w);
         let mut soft = clear.clone();
         let clearer = self.d.store.config.look().clear;
@@ -350,8 +363,8 @@ impl Pen<'_> {
         let coat = thick(clearer, coat);
         let pal = &self.d.pal;
         let (base, light) = (pal[base as usize], if self.paper { [255; 3] } else { pal[TOP as usize] });
-        let v: Vec<Rgb> = (0..w.2 * w.3)
-            .map(|i| {
+        (0..w.2 * w.3)
+            .flat_map(|i| {
                 let (x, y) = (w.0 + i % w.2 - r.0, w.1 + i / w.2 - r.1);
                 let (a, b) = (clear[i as usize], soft[i as usize]);
                 // letters have to be read on it, whatever lies below
@@ -372,8 +385,7 @@ impl Pen<'_> {
                     }
                 }
             })
-            .collect();
-        self.lay(r, &v);
+            .collect()
     }
     /// A picture on its way: `f` says for every point which one of it is seen there.
     fn blit(&mut self, r: R, s: &Sheet, f: impl Fn(f32, f32) -> From) {
@@ -447,7 +459,7 @@ impl Pen<'_> {
         crate::icons::get(name, step, self.paints.as_ref()?)
     }
     /// The same of any size, between our pixels: every point is the mean of four.
-    fn press_in(&mut self, x: f32, y: f32, k: f32, g: &crate::icons::Art) {
+    fn press_in(&mut self, x: f32, y: f32, k: f32, g: &std::rc::Rc<crate::icons::Art>) {
         let (gp, n) = (self.g.p, crate::icons::N);
         let side = (n / 2) as f32 * k;
         let r = (x.floor() as i32, y.floor() as i32, side.ceil() as i32 + 1, side.ceil() as i32 + 1);
@@ -455,24 +467,34 @@ impl Pen<'_> {
         if self.c.still || w.2 <= 0 || w.3 <= 0 {
             return;
         }
-        let below = self.seen(w);
         let (pw, ph) = (w.2 * gp, w.3 * gp);
-        let mut v: Vec<Rgb> = Vec::with_capacity((pw * ph) as usize);
-        for j in 0..ph {
-            for i in 0..pw {
-                let under = below[(j / gp * w.2 + i / gp) as usize];
-                let mut sum = [0u32; 3];
-                for (a, b) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
-                    let a = ((w.0 as f32 + (i as f32 + a) / gp as f32 - x) / k * 2.).floor() as i32;
-                    let b = ((w.1 as f32 + (j as f32 + b) / gp as f32 - y) / k * 2.).floor() as i32;
-                    let c = if a >= 0 && b >= 0 && a < n && b < n { g.v[(b * n + a) as usize].unwrap_or(under) } else { under };
-                    (0..3).for_each(|q| sum[q] += c[q] as u32);
+        let how = [3, x.to_bits() as i64, y.to_bits() as i64, k.to_bits() as i64, std::rc::Rc::as_ptr(g) as i64];
+        let d = self.d;
+        let made = d.panes.get(&self.c, &self.buf, &d.pal, &self.g, w, &how, || {
+            let below = self.seen(w);
+            // which two points of the icon each column and each row lies on
+            let on = |from: i32, at: f32, i: i32| [0.25, 0.75].map(|a| ((from as f32 + (i as f32 + a) / gp as f32 - at) / k * 2.).floor() as i32).map(|a| if a >= 0 && a < n { a } else { -1 });
+            let across: Vec<[i32; 2]> = (0..pw).map(|i| on(w.0, x, i)).collect();
+            let mut v: Vec<Rgb> = Vec::with_capacity((pw * ph) as usize);
+            for j in 0..ph {
+                let down = on(w.1, y, j);
+                let row = &below[(j / gp * w.2) as usize..][..w.2 as usize];
+                for (i, a) in across.iter().enumerate() {
+                    let under = row[i / gp as usize];
+                    let at = |a: i32, b: i32| if a >= 0 && b >= 0 { g.v[(b * n + a) as usize].unwrap_or(under) } else { under };
+                    if a[0] == a[1] && down[0] == down[1] {
+                        v.push(at(a[0], down[0]));
+                        continue;
+                    }
+                    let q = [at(a[0], down[0]), at(a[1], down[0]), at(a[0], down[1]), at(a[1], down[1])];
+                    v.push(std::array::from_fn(|k| (q.iter().map(|c| c[k] as u32).sum::<u32>() / 4) as u8));
                 }
-                v.push(sum.map(|s| (s / 4) as u8));
             }
-        }
+            Pane::Icon(std::sync::Arc::new(v.as_flattened().to_vec()), g.clone())
+        });
+        let Pane::Icon(rgb, _) = made else { return };
         self.clear(r);
-        self.c.photo(w, &Photo { w: pw, h: ph, ..photo(&v, pw, ph) }, (pw, ph));
+        self.c.photo(w, &Photo { w: pw, h: ph, rgb, ..Default::default() }, (pw, ph));
     }
     /// An icon of any size, at a place between our pixels: as fine as the terminal draws.
     fn stamp(&mut self, x: f32, y: f32, k: f32, g: &Icon) {
@@ -531,7 +553,7 @@ fn thick(clear: i64, coat: f32) -> f32 {
 fn pen(c: Canvas, d: &Desk, glass: u8) -> Pen<'_> {
     let (g, look) = (d.geo, d.store.config.look());
     let today = crate::days::now().0;
-    let paints = (look.icons != "lines" && !c.plain()).then(|| crate::icons::Paints::new(&d.pal, &d.colors, look.icons == "color", (crate::days::civil(today).2, crate::days::weekday(today))));
+    let paints = (look.icons != "lines" && !c.plain()).then(|| crate::icons::Paints::new(&d.pal, &d.colors, look.icons == "color", d.store.config.windows.pixels != "fine", (crate::days::civil(today).2, crate::days::weekday(today))));
     Pen {
         paints,
         c,
@@ -578,6 +600,7 @@ fn come(p: &mut Pen, i: usize, front: bool, c: &Come) {
 }
 
 pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
+    let begun = std::time::Instant::now();
     let g = d.geo;
     let (paper, look) = (d.store.config.paper(), d.store.config.look().clone());
     if d.paper.is_none() {
@@ -611,6 +634,9 @@ pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
         }
     }
     let mut c = std::mem::take(&mut d.canvas);
+    if !c.still {
+        d.panes.next(d.low);
+    }
     let glass = if g.pixels { match look.glass.as_str() { "off" => 0, "all" => 2, _ => 1 } } else { 0 };
     // the widgets are drawn once, and again when they move or something on them is new
     let live = c.plain() || d.lively() && part(d.widgets_since, 900.) < 1. || matches!(d.over, Some(Act::Widget(_) | Act::Media(0..=2)));
@@ -622,32 +648,51 @@ pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
         d.under = Some((p.c, hits));
     }
     let alone = d.alone();
+    let low = d.stage.take().filter(|_| d.low && alone.is_none());
     let under = d.under.as_ref().filter(|_| !live && alone.is_none());
-    c.copy(under.map_or(d.paper.as_ref().unwrap(), |u| &u.0));
+    c.copy(low.as_ref().map_or_else(|| under.map_or(d.paper.as_ref().unwrap(), |u| &u.0), |s| &s.c));
     let mut p = pen(c, d, glass);
+    let mut stage = None;
     match under {
+        _ if low.is_some() => {}
         Some(u) => p.hits.extend(u.1.iter().map(|(r, a)| Hit { r: *r, act: a.clone() })),
         None if alone.is_none() => crate::widgets::all(&mut p),
         _ => {}
     }
     if alone.is_none() {
-        if let Some((_, w, at)) = d.lifted() {
+        if let Some((_, w, at)) = d.lifted().filter(|_| low.is_none()) {
             lifted(&mut p, w, at);
         }
     }
+    crate::pace::took("picture: ground", begun);
+    let t = std::time::Instant::now();
     let here = d.stack();
     let front = d.front();
-    if alone.is_none() && d.staged() {
+    if alone.is_none() && d.staged() && low.is_none() {
         crate::wings::draw(&mut p, false);
     }
     let mut cursor = None;
     if let Some(i) = alone {
         cursor = focus(&mut p, &d.wins[i]);
     } else {
+        if let Some(s) = low {
+        p.buf.clone_from(&s.buf);
+        p.hits.clone_from(&s.hits);
+        cursor = s.cursor.clone();
+        stage = Some(s);
+      } else {
         for i in gone {
             window(&mut p, &d.wins[i], false);
         }
+        // windows that lie wholly below the one in front are not seen: through its glass they would only be stripes
+        let over = front.filter(|f| !d.comes.iter().any(|c| c.id == d.wins[*f].id)).map(|f| (f, d.wins[f].place()));
         for i in here {
+            if let Some((f, o)) = over {
+                let w = d.wins[i].place();
+                if i != f && w.0 >= o.0 && w.1 >= o.1 && w.0 + w.2 <= o.0 + o.2 && w.1 + w.3 <= o.1 + o.3 {
+                    continue;
+                }
+            }
             match d.comes.iter().find(|c| c.id == d.wins[i].id) {
                 Some(k) => {
                     come(&mut p, i, Some(i) == front, k);
@@ -687,10 +732,17 @@ pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
                 Go::Fade(..) => {}
             }
         }
+        if g.pixels && !p.c.still {
+            stage = Some(Stage { c: p.c.twin(), buf: p.buf.clone(), hits: p.hits.clone(), cursor: cursor.clone(), films: free_pages(d, &p.c) });
+        }
+      }
+        crate::pace::took("picture: windows", t);
+        let t = std::time::Instant::now();
         if d.dock_seen() {
             dock(&mut p);
         }
         bar(&mut p);
+        crate::pace::took("picture: dock, bar", t);
     }
     for k in &d.ghosts {
         if let Go::Fade(dx, dy) = k.go {
@@ -811,7 +863,10 @@ pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
             cursor = None;
         }
     }
-    let Pen { c, buf, hits, .. } = p;
+    let Pen { mut c, buf, hits, .. } = p;
+    if stage.is_some() {
+        d.stage = stage;
+    }
     d.hits = hits;
     d.panel_at = panel;
     d.note_at = noted;
@@ -820,12 +875,38 @@ pub fn all(d: &mut Desk, s: &mut Screen, soft: bool) -> Vec<u8> {
         d.wins[w].off = off;
     }
     let t = std::time::Instant::now();
+    if !c.still {
+        // where the pages are, as long as nothing lies on them: then a new picture of one needs nothing else to be drawn
+        d.films = free_pages(d, &c);
+    }
+    c.still &= !d.filmed;
     let out = s.frame(&c, buf, &d.pal, look.lines, soft, cursor);
     crate::pace::took("picture: pack", t);
     d.canvas = c;
     out
 }
 
+/// The desktop without its dock and bar and what floats above it.
+pub struct Stage {
+    pub c: Canvas,
+    buf: Buffer,
+    hits: Vec<Hit>,
+    cursor: Option<Cursor>,
+    pub films: Vec<(u64, usize)>,
+}
+/// The pages nothing lies on, and which photo of the canvas each of them is.
+fn free_pages(d: &Desk, c: &Canvas) -> Vec<(u64, usize)> {
+    let p = d.geo.p;
+    d.here().into_iter().filter_map(|i| {
+        let Inside::Web(t) = &d.wins[i].inside else { return None };
+        let f = t.view()?;
+        let k = c.photos.iter().position(|o| std::sync::Arc::ptr_eq(&o.rgb, &f.rgb))?;
+        let f = &c.photos[k];
+        let (x1, y1) = ((f.x + f.show.0 / p).min(c.w), (f.y + f.show.1 / p).min(c.h));
+        let whole = f.x >= 0 && f.y >= 0 && (f.y..y1).all(|y| c.a[(y * c.w + f.x) as usize..(y * c.w + x1) as usize].iter().all(|l| *l == PHOTO + k as u8));
+        whole.then_some((d.wins[i].id, k))
+    }).collect()
+}
 /// One window and nothing else.
 fn focus(p: &mut Pen, w: &Win) -> Option<Cursor> {
     let r = (0, 0, p.c.w, p.c.h);
@@ -1222,26 +1303,45 @@ fn window(p: &mut Pen, w: &Win, front: bool) -> Option<Cursor> {
     }
     // drawn as always; then whatever is only ground lets through what lies below, and letters and icons stay sharp
     let r = whole(frame_of(w, &p.g), &p.g, &p.c);
-    let mut soft = p.seen(r);
-    motion::blur(&mut soft, r.2, r.3, 2);
-    let (paper, white) = (p.paper, [255; 3]);
-    soft.iter_mut().for_each(|b| *b = if paper { mix(*b, white, 0.2) } else { b.map(|v| if v > 120 { 120 + (v - 120) / 3 } else { v }) });
-    p.under = Some((r, soft));
+    let (paper, white, d) = (p.paper, [255; 3], p.d);
+    let t = std::time::Instant::now();
+    let under = d.panes.get(&p.c, &p.buf, &d.pal, &p.g, r, &[2, paper as i64, d.store.config.look().clear], || {
+        let mut v = p.seen(r);
+        motion::blur(&mut v, r.2, r.3, 2);
+        v.iter_mut().for_each(|b| *b = if paper { mix(*b, white, 0.2) } else { b.map(|v| if v > 120 { 120 + (v - 120) / 3 } else { v }) });
+        Pane::Soft(std::rc::Rc::new(Soft { r, v, coats: Default::default() }))
+    });
+    p.under = match under {
+        Pane::Soft(s) => Some(s),
+        _ => None,
+    };
     p.c.solid = vec![false; p.c.a.len()];
+    crate::pace::took("window: below", t);
+    let t = std::time::Instant::now();
     let k = window_in(p, w, front);
+    crate::pace::took("window: inside", t);
+    let t = std::time::Instant::now();
     let solid = std::mem::take(&mut p.c.solid);
-    if let Some((r, soft)) = p.under.take() {
-        let pal = &p.d.pal;
+    if let Some(s) = p.under.take() {
+        let coats = [GROUND, LIFT, TERM].map(|l| coat(&s, l, p));
         let n = p.c.photos.len();
         if n < 190 {
-            let (mut v, mut any) = (vec![0u8; soft.len() * 3], false);
-            for (i, b) in soft.iter().enumerate() {
-                let at = ((r.1 + i as i32 / r.2) * p.c.w + r.0 + i as i32 % r.2) as usize;
-                let l = p.c.a[at];
-                if matches!(l, GROUND | LIFT | TERM) && !solid[at] {
-                    v[i * 3..i * 3 + 3].copy_from_slice(&coated(*b, pal[l as usize], paper, p.d.store.config.look().clear));
-                    p.c.a[at] = PHOTO + n as u8;
-                    any = true;
+            let (mut v, mut any) = (vec![0u8; s.v.len() * 3], false);
+            for j in 0..r.3 {
+                let (from, row) = (((r.1 + j) * p.c.w + r.0) as usize, (j * r.2) as usize);
+                let (a, solid) = (&mut p.c.a[from..from + r.2 as usize], &solid[from..from + r.2 as usize]);
+                for (i, (l, solid)) in a.iter_mut().zip(solid).enumerate() {
+                    let coat = match *l {
+                        GROUND => coats[0],
+                        LIFT => coats[1],
+                        TERM => coats[2],
+                        _ => continue,
+                    };
+                    if !solid {
+                        v[(row + i) * 3..(row + i) * 3 + 3].copy_from_slice(&coat[row + i]);
+                        *l = PHOTO + n as u8;
+                        any = true;
+                    }
                 }
             }
             if any {
@@ -1250,7 +1350,16 @@ fn window(p: &mut Pen, w: &Win, front: bool) -> Option<Cursor> {
             }
         }
     }
+    crate::pace::took("window: glass", t);
     k
+}
+/// What lies below, with a coat of this ground.
+fn coat<'a>(s: &'a Soft, l: u8, p: &Pen) -> &'a [Rgb] {
+    let k = match l { GROUND => 0, LIFT => 1, _ => 2 };
+    s.coats[k].get_or_init(|| {
+        let (base, clear) = (p.d.pal[l as usize], p.d.store.config.look().clear);
+        s.v.iter().map(|b| coated(*b, base, p.paper, clear)).collect()
+    })
 }
 /// A coat of colour on glass: thin enough to see that there is something below, thick enough to read on.
 fn coated(below: Rgb, base: Rgb, paper: bool, clear: i64) -> Rgb {
@@ -1446,6 +1555,15 @@ fn sign(name: &str) -> [&'static str; 8] {
         "pause" => ["..##.##..", "..##.##..", "..##.##..", "..##.##..", "..##.##..", "..##.##..", "..##.##..", "........."],
         "first" => [".#....#..", ".#...##..", ".#..###..", ".#.####..", ".#..###..", ".#...##..", ".#....#..", "........."],
         "last" => ["..#....#.", "..##...#.", "..###..#.", "..####.#.", "..###..#.", "..##...#.", "..#....#.", "........."],
+        "hollow" => [".........", "..##.##..", ".#..#..#.", ".#.....#.", "..#...#..", "...#.#...", "....#....", "........."],
+        "home" => ["....#....", "...###...", "..#####..", ".#######.", "#########", ".###.###.", ".###.###.", ".###.###."],
+        "library" => ["#.#.##...", "#.#.##...", "#.#..##..", "#.#..##..", "#.#...##.", "#.#...##.", "#.#....##", "#.#....##"],
+        "queue" => ["#########", "#.......#", "#########", ".........", "#########", ".........", "#########", "........."],
+        "mic" => ["...###...", "...###...", "...###...", ".#.###.#.", ".#.....#.", "..#####..", "....#....", "..#####.."],
+        "speaker" => [".#######.", ".#.....#.", ".#..#..#.", ".#.....#.", ".#.###.#.", ".#.###.#.", ".#.....#.", ".#######."],
+        "volume" => ["...#.....", "..##..#..", "####...#.", "####.#.#.", "####.#.#.", "####...#.", "..##..#..", "...#....."],
+        "dots" => [".........", ".........", ".........", "##.##.##.", "##.##.##.", ".........", ".........", "........."],
+        "clock" => ["..#####..", ".#..#..#.", "#...#...#", "#...###.#", "#.......#", ".#.....#.", "..#####..", "........."],
         "heart" => [".........", "..##.##..", ".#######.", ".#######.", "..#####..", "...###...", "....#....", "........."],
         "star" => ["....#....", "....#....", "#########", ".#######.", "..#####..", "..#####..", ".##...##.", ".#.....#."],
         "mix" => [".........", "##....##.", "..#..#.##", "...##..#.", "...##..#.", "..#..#.##", "##....##.", "........."],
@@ -1473,6 +1591,14 @@ pub fn mark(p: &mut Pen, name: &str, x: i32, y: i32, ink: u8) {
         }
     }
 }
+/// The same, larger.
+pub fn mark_k(p: &mut Pen, name: &str, x: i32, y: i32, ink: u8, k: i32) {
+    for (j, row) in sign(name).iter().enumerate() {
+        for (i, _) in row.bytes().enumerate().filter(|d| d.1 == b'#') {
+            p.c.rect(x + i as i32 * k, y + j as i32 * k, k, k, ink);
+        }
+    }
+}
 /// The bar over a small program.
 pub fn tools(p: &mut Pen, (x, y, w): (i32, i32, i32)) {
     let (ground, line) = (p.ground(), p.line());
@@ -1482,7 +1608,7 @@ pub fn tools(p: &mut Pen, (x, y, w): (i32, i32, i32)) {
 }
 /// Something to press: one of the signs, or a word.
 pub fn tool(p: &mut Pen, id: u64, n: usize, x: i32, y: i32, name: &str, on: bool) {
-    const SIGNS: [&str; 20] = ["back", "next", "close", "write", "trash", "less", "more", "fit", "turn", "play", "pause", "first", "last", "heart", "star", "mix", "again", "look", "list", "ribbon"];
+    const SIGNS: [&str; 28] = ["back", "next", "close", "write", "trash", "less", "more", "fit", "turn", "play", "pause", "first", "last", "heart", "star", "mix", "again", "look", "list", "ribbon", "hollow", "home", "library", "queue", "mic", "speaker", "volume", "dots"];
     let is = SIGNS.iter().position(|s| *s == name);
     let (soft, line, quiet) = (p.soft(), p.line(), p.quiet());
     let w = if is.is_some() { 17 } else { p.c.wide(name) + 9 };
@@ -1495,7 +1621,7 @@ pub fn tool(p: &mut Pen, id: u64, n: usize, x: i32, y: i32, name: &str, on: bool
     }
     let ink = if on { GROUND } else if over { TOP } else { quiet };
     match is {
-        Some(k) if p.c.plain() => p.c.text(x, y + 1, ["<", ">", "x", "+", "x", "-", "+", "#", "r", ">", "=", "<", ">", "v", "*", "m", "r", "?", "=", "#"][k], if over { TOP } else { quiet }),
+        Some(k) if p.c.plain() => p.c.text(x, y + 1, ["<", ">", "x", "+", "x", "-", "+", "#", "r", ">", "=", "<", ">", "v", "*", "m", "r", "?", "=", "#", "v", "h", "l", "=", "w", "o", "u", "."][k], if over { TOP } else { quiet }),
         // it nods when the hand comes
         Some(_) => mark(p, name, x + 4, y + 4 + down - over as i32, ink),
         None => p.c.text(x + 5, y + if p.c.plain() { 1 } else { 5 }, name, if p.c.plain() && on { TOP } else { ink }),

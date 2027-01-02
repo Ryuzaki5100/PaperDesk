@@ -35,6 +35,8 @@ mod sky;
 mod sound;
 #[cfg(target_os = "macos")]
 mod speaker;
+mod tuner;
+mod kept;
 mod stage;
 mod spotify;
 mod store;
